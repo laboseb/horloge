@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#a3271f">
+<meta name="description" content="Réglage par Bluetooth de l'horloge LED ESP32-C3">
+<title>Horloge LED</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icone-192.png">
+<style>
+:root{--fond:#f4f2ef;--carte:#fff;--texte:#1f1c1a;--doux:#6a625c;--trait:#ddd7d0;--accent:#a3271f;--surAccent:#fff;--ok:#24703a;--ko:#b3261e;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--fond:#171412;--carte:#221e1b;--texte:#f1ece7;--doux:#aaa097;--trait:#3b3530;--accent:#ff6a5c;--surAccent:#2a0703;--ok:#7fd196;--ko:#ff8f85;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--fond);color:var(--texte);font:16px/1.5 system-ui,Roboto,sans-serif}
+main{max-width:980px;margin:auto;padding:16px 16px 110px}
+h1{font-size:22px;margin:0}h2{font-size:18px;margin:0 0 8px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px}
+.grille{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:14px}
+.carte{background:var(--carte);border:1px solid var(--trait);border-radius:14px;padding:16px;min-width:0}
+.ligne{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px}
+.bloc{margin:8px 0}.bloc label,.doux{color:var(--doux);font-size:14px}
+button,select,input[type=text],input[type=password],input[type=time]{font:inherit;color:inherit;background:var(--fond);border:1px solid var(--trait);border-radius:10px;min-height:44px;padding:8px 12px}
+select,input[type=text],input[type=password]{width:100%}
+button{cursor:pointer}button.p{background:var(--accent);color:var(--surAccent);border-color:var(--accent);font-weight:600}
+button:disabled{opacity:.5;cursor:default}
+input[type=range]{flex:1;min-width:0;accent-color:var(--accent)}input[type=checkbox]{width:22px;height:22px;accent-color:var(--accent)}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.val{min-width:3.2em;text-align:right;font-variant-numeric:tabular-nums}
+.msg{min-height:24px;font-size:14px}.ok{color:var(--ok)}.ko{color:var(--ko)}
+canvas{width:100%;height:auto;display:block;border-radius:10px}
+#barre{display:flex;height:16px;border-radius:5px;overflow:hidden;margin-top:6px}
+#code{font-weight:600}
+#sauver{position:fixed;left:0;right:0;bottom:0;background:var(--carte);border-top:1px solid var(--trait);padding:10px 16px}
+#sauver>div{max-width:948px;margin:auto;display:flex;align-items:center;gap:12px;justify-content:space-between}
+[hidden]{display:none!important}
+.deux{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+#villes button{display:block;width:100%;text-align:left;margin-top:6px}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Horloge LED</h1><button id="deco" hidden>Déconnecter</button></header>
+
+<section id="accueil" class="carte">
+  <h2>Se connecter à l'horloge</h2>
+  <p>Placez-vous à quelques mètres de l'horloge, Bluetooth activé sur le téléphone.</p>
+  <button id="co" class="p">Connecter en Bluetooth</button>
+  <p id="mco" class="msg" aria-live="polite"></p>
+  <p id="code" hidden>À la première connexion, l'horloge affiche un code à 6 chiffres. Saisissez-le sur le téléphone quand il le demande.</p>
+</section>
+
+<div id="app" hidden>
+  <p id="lien" class="msg" aria-live="polite"></p>
+  <section class="carte" style="margin-bottom:14px">
+    <canvas id="led" width="640" height="172" role="img" aria-label="Aperçu de l'afficheur"></canvas>
+    <p class="doux" style="margin:8px 0 0">Aperçu. La luminosité réelle se juge sur l'horloge.</p>
+  </section>
+  <div class="grille">
+    <section class="carte">
+      <h2>WiFi</h2>
+      <p id="wifi" class="msg" aria-live="polite"></p>
+      <div class="bloc"><label for="ssid">Réseau (2,4 GHz)</label><select id="ssid"><option value="">Lancez une recherche</option></select></div>
+      <button id="scan">Rechercher les réseaux</button>
+      <div class="bloc" id="blocAutre" hidden><label for="autre">Nom exact du réseau</label><input type="text" id="autre" maxlength="32" autocapitalize="off" autocomplete="off" spellcheck="false"></div>
+      <div class="bloc"><label for="mdp">Mot de passe</label><input type="password" id="mdp" maxlength="64" autocomplete="off" aria-describedby="mwifi"></div>
+      <label class="ligne">Afficher le mot de passe<input type="checkbox" id="voir"></label>
+      <button id="testw" class="p">Tester puis enregistrer</button>
+      <p id="mwifi" class="msg" aria-live="polite"></p>
+    </section>
+
+    <section class="carte">
+      <h2>Luminosité</h2>
+      <div id="barre" role="img" aria-label="Plages nuit, aube et jour sur 24 heures"></div>
+      <div class="ligne doux" style="min-height:20px;font-size:12px"><span>0h</span><span>6h</span><span>12h</span><span>18h</span><span>24h</span></div>
+      <div class="ligne"><label for="aube">Aube à partir de</label><input type="time" id="aube" data-r></div>
+      <div class="ligne"><label for="iaube" class="doux">Intensité</label><input type="range" id="iaube" min="0" max="15" data-r><span class="val" id="iaubev"></span></div>
+      <div class="ligne"><label for="jour">Jour à partir de</label><input type="time" id="jour" data-r></div>
+      <div class="ligne"><label for="ijour" class="doux">Intensité</label><input type="range" id="ijour" min="0" max="15" data-r><span class="val" id="ijourv"></span></div>
+      <div class="ligne"><label for="nuit">Nuit à partir de</label><input type="time" id="nuit" data-r></div>
+      <div class="bloc"><label for="gnuit">Luminosité de nuit</label><select id="gnuit" data-r><option value="0">Éteint</option><option value="25">Très sombre (25 % du minimum)</option><option value="40">Sombre (40 % du minimum)</option><option value="50">Sombre (50 % du minimum)</option><option value="100">Minimum normal de l'afficheur</option></select></div>
+      <div class="bloc"><label for="per">Cadence de nuit</label><select id="per" data-r><option value="5">200 Hz (conseillé)</option><option value="10">100 Hz (si des lignes restent sombres)</option></select></div>
+      <p class="doux" style="margin:8px 0 4px">Voir le réglage enregistré pendant 20 s :</p>
+      <div class="deux"><button data-essai="1">Essai nuit</button><button data-essai="3">Essai aube</button></div>
+      <p id="mlum" class="msg ko" aria-live="polite"></p>
+    </section>
+
+    <section class="carte">
+      <h2>Informations affichées</h2>
+      <div id="infos"></div>
+      <div class="bloc"><label for="ville">Commune pour la météo</label><input type="text" id="ville" maxlength="30" autocomplete="off"></div>
+      <button id="chv">Chercher la commune</button>
+      <div id="villes"></div>
+      <p id="mville" class="msg" aria-live="polite"></p>
+      <div class="ligne"><label for="duree" class="doux">Heure fixe</label><input type="range" id="duree" min="10" max="120" step="5" data-r><span class="val" id="dureev"></span></div>
+      <div class="ligne"><label for="vit" class="doux">Défilement</label><input type="range" id="vit" min="20" max="80" step="5" data-r><span class="val" id="vitv"></span></div>
+    </section>
+
+    <section class="carte">
+      <h2>Système</h2>
+      <div id="sys"></div>
+      <div class="bloc"><label for="ota">Mot de passe de mise à jour par WiFi</label><input type="password" id="ota" maxlength="32" autocomplete="off" data-r></div>
+      <p class="doux" style="margin:0 0 10px">8 caractères minimum. Champ vide : fonction désactivée.</p>
+      <div class="deux"><button id="reboot">Redémarrer</button><button id="usine">Tout effacer</button></div>
+      <p id="msys" class="msg" aria-live="polite"></p>
+    </section>
+  </div>
+</div>
+</main>
+<div id="sauver" hidden><div><span id="msauv" class="msg" aria-live="polite"></span><button id="ok" class="p">Enregistrer</button></div></div>
+
+<script>
+'use strict';
+const U=n=>`7a1c000${n}-5b0e-4f6d-9a53-8c2f1e6d4b10`;
+const SERVICE=U(1),CAR={config:U(2),ordre:U(3),etat:U(4),reseaux:U(5)};
+const $=i=>document.getElementById(i);
+const INFOS=['Date','Température extérieure',"Risque de pluie dans l'heure",'Mini et maxi de demain','Lever et coucher du soleil',"Qualité de l'air",'Couleur Tempo de demain'];
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+const p2=n=>String(n).padStart(2,'0');
+let lien=null,conf=null,etat={},pos={lat:999,lon:999,ville:''},voulu=false,occupe=false;
+
+/* ---------- Texte « clé=valeur » ---------- */
+function lire(t){const o={};for(const l of t.split('\n')){const i=l.indexOf('=');if(i>0)o[l.slice(0,i)]=l.slice(i+1);}return o;}
+const enMin=v=>{const m=/^(\d\d):(\d\d)/.exec(v);return m?+m[1]*60+ +m[2]:null;};
+const enHeure=m=>p2(Math.floor(m/60))+':'+p2(m%60);
+
+/* ---------- Liaison Bluetooth ---------- */
+class Lien{
+  constructor(dev){this.dev=dev;this.file=Promise.resolve();}
+  async ouvrir(){
+    const g=await this.dev.gatt.connect();
+    const s=await g.getPrimaryService(SERVICE);
+    this.c={};
+    for(const k in CAR)this.c[k]=await s.getCharacteristic(CAR[k]);
+  }
+  // Une seule opération Bluetooth à la fois
+  tour(f){const p=this.file.then(f,f);this.file=p.catch(()=>{});return p;}
+  lire(k){return this.tour(async()=>new TextDecoder().decode(await this.c[k].readValue()));}
+  ecrire(k,t){const b=new TextEncoder().encode(t);if(b.length>480)return Promise.reject(new Error('Texte trop long'));
+    return this.tour(()=>this.c[k].writeValueWithResponse(b));}
+  get actif(){return this.dev.gatt.connected;}
+  fermer(){this.dev.gatt.disconnect();}
+}
+
+/* ---------- Démonstration sans horloge : ajouter ?demo à l'adresse ---------- */
+class Demo{
+  constructor(){this.actif=true;this.t=Date.now();this.s={essai:0,scan:0,cfg:0,cfgseq:0,wifi:2,ssid:'MaisonExemple'};
+    this.cf='aube=330\njour=420\nnuit=1380\niaube=1\nijour=2\ngnuit=25\nper=5\nduree=30\nvit=40\ninfos=7\nlat=999.0000\nlon=999.0000\nville=\nota=\n';}
+  async lire(k){await pause(40);
+    if(k==='config')return this.cf;if(k==='reseaux')return 'MaisonExemple\t-48\t1\nVoisin\t-80\t1\n';
+    return `v=20\nwifi=${this.s.wifi}\nssid=${this.s.ssid}\nip=192.168.1.50\nrssi=-58\nerr=\nessai=${this.s.essai}\nscan=${this.s.scan}\ncfg=${this.s.cfg}\ncfgseq=${this.s.cfgseq}\nntp=1\nup=${Math.floor((Date.now()-this.t)/1000)}\nram=110000\nmeteo=4\n`;}
+  async ecrire(k,t){await pause(40);
+    if(k==='config'){this.cf=t.replace(/ota=.+/,'ota=*');this.s.cfg=1;this.s.cfgseq++;}
+    else if(t==='scan')setTimeout(()=>this.s.scan++,900);
+    else if(t.startsWith('wifi')){this.s.essai=1;setTimeout(()=>{this.s.essai=2;this.s.ssid=t.split('\n')[1];},1500);}}
+  fermer(){this.actif=false;perdu();}
+}
+
+async function lireAvecCode(l){
+  // Le premier accès déclenche l'appairage : il échoue tant que le code n'est pas validé.
+  const fin=Date.now()+90000;let e;
+  while(Date.now()<fin){
+    try{return await l.lire('config');}
+    catch(x){e=x;$('code').hidden=false;dire('mco','En attente du code à 6 chiffres…');
+      await pause(1500);
+      if(!l.actif){try{await l.ouvrir();}catch(y){e=y;}}}
+  }
+  throw e;
+}
+
+function dire(id,t,c=''){$(id).textContent=t;$(id).className='msg '+c;}
+
+async function connecter(){
+  if(occupe)return;occupe=true;$('co').disabled=true;$('code').hidden=true;
+  try{
+    let l;
+    if(location.search.includes('demo'))l=new Demo();
+    else{
+      const d=await navigator.bluetooth.requestDevice({filters:[{services:[SERVICE]}]});
+      d.addEventListener('gattserverdisconnected',perdu);
+      dire('mco','Connexion…');
+      l=new Lien(d);
+      let e;for(let i=0;i<3;i++){try{await l.ouvrir();e=null;break;}catch(x){e=x;await pause(1000);}}
+      if(e)throw e;
+    }
+    voulu=true;
+    const t=await lireAvecCode(l);
+    lien=l;remplir(lire(t));
+    $('accueil').hidden=true;$('app').hidden=false;$('sauver').hidden=false;$('deco').hidden=false;
+    dire('lien',l instanceof Demo?'Mode démonstration : aucune horloge connectée.':'Horloge connectée.','ok');
+    dire('mco','');
+    suivre();
+  }catch(e){
+    voulu=false;
+    dire('mco',e.name==='NotFoundError'?'Aucune horloge choisie. Vérifiez qu\'elle est sous tension et proche.':
+      'Connexion impossible. Si l\'horloge a été effacée, supprimez « Horloge » dans les paramètres Bluetooth du téléphone, puis réessayez.','ko');
+  }finally{occupe=false;$('co').disabled=false;}
+}
+
+async function perdu(){
+  if(!voulu||!lien)return;
+  const l=lien;
+  dire('lien','Liaison perdue, reconnexion…','ko');
+  if(l instanceof Lien){
+    for(let i=0;i<8&&voulu;i++){
+      await pause(2000);
+      try{await l.ouvrir();await l.lire('etat');dire('lien','Horloge connectée.','ok');suivre();return;}catch(e){}
+    }
+  }
+  if(voulu)quitter('Liaison perdue. Reconnectez-vous.');
+}
+
+function quitter(m){
+  voulu=false;const l=lien;lien=null;
+  try{l&&l.actif&&l.fermer();}catch(e){}
+  $('accueil').hidden=false;$('app').hidden=true;$('sauver').hidden=true;$('deco').hidden=true;
+  dire('mco',m||'');
+}
+
+/* ---------- Réglages ---------- */
+function remplir(o){
+  conf=o;pos={lat:+o.lat,lon:+o.lon,ville:o.ville||''};
+  for(const k of['aube','jour','nuit'])$(k).value=enHeure(+o[k]);
+  for(const k of['iaube','ijour','duree','vit','per'])$(k).value=o[k];
+  if(![...$('gnuit').options].some(x=>x.value===o.gnuit))$('gnuit').add(new Option(o.gnuit+' % du minimum',o.gnuit));
+  $('gnuit').value=o.gnuit;
+  document.querySelectorAll('[data-i]').forEach(x=>x.checked=!!(+o.infos>>+x.dataset.i&1));
+  $('ota').value=o.ota==='*'?'********':'';$('ota').dataset.ancien=$('ota').value;
+  $('ville').value=pos.ville;$('villes').textContent='';
+  maj();dire('msauv','');
+}
+function texteConfig(){
+  const v=k=>$(k).value;let infos=0;
+  document.querySelectorAll('[data-i]').forEach(x=>{if(x.checked)infos|=1<<+x.dataset.i;});
+  const ota=v('ota')===$('ota').dataset.ancien?(v('ota')?'*':''):v('ota');
+  return `aube=${enMin(v('aube'))}\njour=${enMin(v('jour'))}\nnuit=${enMin(v('nuit'))}\niaube=${v('iaube')}\nijour=${v('ijour')}\ngnuit=${v('gnuit')}\nper=${v('per')}\nduree=${v('duree')}\nvit=${v('vit')}\ninfos=${infos}\nlat=${pos.lat.toFixed(4)}\nlon=${pos.lon.toFixed(4)}\nville=${pos.ville}\nota=${ota}\n`;
+}
+function plagesOk(){
+  const a=enMin($('aube').value),j=enMin($('jour').value),n=enMin($('nuit').value);
+  return a!==null&&j!==null&&n!==null&&a<j&&(n>j||n<a);
+}
+function maj(){
+  $('iaubev').textContent=$('iaube').value+'/15';$('ijourv').textContent=$('ijour').value+'/15';
+  $('dureev').textContent=$('duree').value+' s';$('vitv').textContent=$('vit').value+' ms';
+  const bon=plagesOk();
+  dire('mlum',bon?'':"L'aube doit précéder le jour, et la nuit commencer après le jour (ou après minuit).",'ko');
+  if(bon){
+    const a=enMin($('aube').value),j=enMin($('jour').value),n=enMin($('nuit').value),b=$('barre');b.textContent='';
+    let prec=-1;
+    for(let m=0;m<=1440;m+=10){
+      const e=m===1440?-2:(n>j?(m>=n||m<a):(m>=n&&m<a))?0:(m>=a&&m<j)?1:2;
+      if(e!==prec){const d=document.createElement('div');d.style.background=['#4a433e','#e58a4e','#f3c65f'][e]||'';d.dataset.m=m;b.append(d);prec=e;}
+    }
+    const f=[...b.children];f.slice(0,-1).forEach((d,i)=>d.style.width=(f[i+1].dataset.m-d.dataset.m)/14.4+'%');f.pop().remove();
+  }
+  const modif=conf&&lien&&(()=>{const n=lire(texteConfig());return Object.keys(n).some(k=>k==='lat'||k==='lon'?+n[k]!==+conf[k]:n[k]!==(conf[k]??''));})();
+  $('ok').disabled=!modif||!bon;
+  if(modif)dire('msauv','Modifications non enregistrées');else if($('msauv').textContent.startsWith('Modif'))dire('msauv','');
+}
+async function enregistrer(){
+  if(!lien||!plagesOk())return;
+  const o=$('ota').value;
+  if(o&&o!==$('ota').dataset.ancien&&(o.length<8||/[^\x20-\x7e]/.test(o))){dire('msauv','Mise à jour : 8 caractères minimum, sans accent.','ko');return;}
+  $('ok').disabled=true;dire('msauv','Enregistrement…');
+  try{
+    const avant=+lire(await lien.lire('etat')).cfgseq;
+    await lien.ecrire('config',texteConfig());
+    for(let i=0;i<20;i++){
+      await pause(300);
+      const e=lire(await lien.lire('etat'));
+      if(+e.cfgseq!==avant){
+        if(e.cfg!=='1')throw new Error('refus');
+        remplir(lire(await lien.lire('config')));dire('msauv','Réglages enregistrés dans l\'horloge.','ok');return;
+      }
+    }
+    throw new Error('delai');
+  }catch(e){maj();dire('msauv',e.message==='refus'?'Réglages refusés par l\'horloge.':'Échec de l\'enregistrement, réessayez.','ko');}
+}
+
+/* ---------- Suivi de l'état ---------- */
+let suivi=0,scanVu=null;
+async function suivre(){
+  const n=++suivi;
+  while(voulu&&lien&&n===suivi&&lien.actif){
+    try{etat=lire(await lien.lire('etat'));montrerEtat();}catch(e){}
+    await pause(2000);
+  }
+}
+function duree(s){s=+s;return s<3600?Math.floor(s/60)+' min':s<86400?Math.floor(s/3600)+' h '+Math.floor(s%3600/60)+' min':Math.floor(s/86400)+' j '+Math.floor(s%86400/3600)+' h';}
+function montrerEtat(){
+  const e=etat,w=+e.wifi;
+  if(w===2)dire('wifi',`Connectée à « ${e.ssid} » (${e.rssi} dBm)`,'ok');
+  else dire('wifi',['Aucun réseau enregistré.','Connexion en cours…','',`Échec avec « ${e.ssid} » : ${e.err}.`,'Recherche des réseaux…'][w]||'',w===3?'ko':'');
+  const l=[['Version',e.v],['Adresse IP',e.ip||'aucune'],['Heure Internet',+e.ntp?'à l\'heure':'en attente'],['Météo',+e.meteo<0?'aucune donnée':'il y a '+e.meteo+' min'],['En service depuis',duree(e.up)],['Mémoire libre',Math.round(e.ram/1024)+' Ko']];
+  $('sys').textContent='';
+  for(const[a,b]of l){const d=document.createElement('div');d.className='ligne';const x=document.createElement('span'),y=document.createElement('span');x.className='doux';x.textContent=a;y.textContent=b;d.append(x,y);$('sys').append(d);}
+}
+
+/* ---------- WiFi ---------- */
+async function chercher(){
+  $('scan').disabled=true;dire('mwifi','Recherche, environ 10 secondes…');
+  try{
+    const avant=lire(await lien.lire('etat')).scan;
+    await lien.ecrire('ordre','scan');
+    for(let i=0;i<50;i++){
+      await pause(1000);
+      if(lire(await lien.lire('etat')).scan!==avant){
+        await pause(600);
+        const s=$('ssid');s.textContent='';
+        const r=(await lien.lire('reseaux')).split('\n').filter(Boolean).map(x=>x.split('\t'));
+        for(const[n,p,c]of r)s.add(new Option(`${n} (${+p>-60?'fort':+p>-75?'moyen':'faible'}${c==='0'?', sans mot de passe':''})`,n));
+        s.add(new Option('Autre réseau ou réseau masqué','\u0000'));
+        $('blocAutre').hidden=r.length>0;if(!r.length)s.value='\u0000';
+        dire('mwifi',r.length?r.length+' réseau(x) trouvé(s).':'Aucun réseau trouvé.');return;
+      }
+    }
+    dire('mwifi','Pas de réponse, réessayez.','ko');
+  }catch(e){dire('mwifi','Recherche impossible, réessayez.','ko');}
+  finally{$('scan').disabled=false;}
+}
+async function testerWifi(){
+  const ch=$('ssid').value,n=ch==='\u0000'?$('autre').value:ch,m=$('mdp').value;
+  if(!n){dire('mwifi','Choisissez d\'abord un réseau.','ko');return;}
+  if(new TextEncoder().encode(n).length>32||/[\n\t]/.test(n)){dire('mwifi','Nom de réseau trop long ou incorrect.','ko');return;}
+  if(m&&(m.length<8||/[^\x20-\x7e]/.test(m))){dire('mwifi','Le mot de passe compte au moins 8 caractères, sans accent.','ko');return;}
+  $('testw').disabled=true;dire('mwifi','Test de la connexion, jusqu\'à 40 secondes…');
+  try{
+    await lien.ecrire('ordre',`wifi\n${n}\n${m}`);
+    for(let i=0;i<60;i++){
+      await pause(1200);
+      const e=lire(await lien.lire('etat'));
+      if(e.essai==='2'){dire('mwifi','Connexion réussie, réseau enregistré.','ok');$('mdp').value='';return;}
+      if(e.essai==='3'){dire('mwifi',`Échec : ${e.err||'connexion impossible'}. L'ancien réseau est conservé.`,'ko');return;}
+    }
+    dire('mwifi','Pas de réponse, réessayez.','ko');
+  }catch(e){dire('mwifi','Liaison Bluetooth interrompue, réessayez.','ko');}
+  finally{$('testw').disabled=false;}
+}
+
+/* ---------- Commune ---------- */
+function couper(t,max){let r='';for(const c of t.replace(/[\n\r\t]/g,' ')){if(new TextEncoder().encode(r+c).length>max)break;r+=c;}return r;}
+async function chercherVille(){
+  const q=$('ville').value.trim();
+  if(!q){pos={lat:999,lon:999,ville:''};$('villes').textContent='';dire('mville','Météo désactivée.');maj();return;}
+  dire('mville','Recherche…');
+  try{
+    const r=await fetch('https://geocoding-api.open-meteo.com/v1/search?count=5&language=fr&format=json&name='+encodeURIComponent(q));
+    if(!r.ok)throw 0;
+    const l=(await r.json()).results||[];
+    $('villes').textContent='';
+    for(const v of l){
+      const b=document.createElement('button');b.textContent=[v.name,v.admin2||v.admin1,v.country].filter(Boolean).join(', ');
+      b.onclick=()=>{pos={lat:v.latitude,lon:v.longitude,ville:couper(v.name,32)};$('ville').value=pos.ville;$('villes').textContent='';dire('mville','Commune choisie : '+pos.ville+'. Pensez à enregistrer.','ok');maj();};
+      $('villes').append(b);
+    }
+    dire('mville',l.length?'Choisissez la bonne commune :':'Commune introuvable.',l.length?'':'ko');
+  }catch(e){dire('mville','Recherche impossible : le téléphone doit avoir accès à Internet.','ko');}
+}
+
+/* ---------- Aperçu (police de l'horloge) ---------- */
+const POL={' ':[0,0],'%':[35,19,8,100,98],'-':[8,8,8,8,8],'.':[96,96],'/':[32,16,8,4,2],'0':[126,66,126],'1':[4,126,0],'2':[114,82,94],'3':[82,82,126],'4':[30,16,126],'5':[94,82,114],'6':[126,82,114],'7':[2,114,14],'8':[126,82,126],'9':[94,82,126],':':[108],'°':[2,5,2],A:[124,18,17,18,124],B:[127,73,73,73,54],C:[62,65,65,65,34],D:[127,65,65,65,62],E:[127,73,73,73,65],F:[127,9,9,9,1],J:[32,64,65,63,1],L:[127,64,64,64,64],M:[127,2,28,2,127],N:[127,4,8,16,127],O:[62,65,65,65,62],P:[127,9,9,9,6],S:[38,73,73,73,50],T:[3,1,127,1,3],V:[31,32,64,32,31],a:[32,84,84,120,64],b:[127,40,68,68,56],c:[56,68,68,68,40],d:[56,68,68,40,127],e:[56,84,84,84,24],h:[127,8,4,4,120],i:[68,125,64],l:[65,127,64],m:[124,4,120,4,120],n:[124,8,4,4,120],o:[56,68,68,68,56],p:[252,24,36,36,24],r:[124,8,4,4,8],s:[72,84,84,84,36],t:[4,63,68,36],u:[60,64,64,32,124],v:[28,32,64,32,28],x:[68,40,16,40,68]};
+const JO=['Dimanche','Lundi','Mardi','Mercredi','Jeudi','Vendredi','Samedi'],MO=['Jan.','Fev.','Mar.','Avr.','Mai','Juin','Juil.','Aou.','Sep.','Oct.','Nov.','Dec.'];
+const EX=i=>{const d=new Date();return[`${JO[d.getDay()]} ${d.getDate()} ${MO[d.getMonth()]} ${d.getFullYear()}`,'Ext. 6°C','Pluie 40%','Demain 3/9°C','Soleil 08:56 - 17:01','Air bon','Tempo demain Bleu'][i];};
+const cols=t=>{const c=[];[...t].forEach((x,i)=>{if(i)c.push(0);c.push(...(POL[x]||[0,0]));});return c;};
+let phase=-1,tPhase=performance.now();
+const calme=matchMedia('(prefers-reduced-motion: reduce)').matches;
+function dessiner(){
+  if($('app').hidden)return;
+  const g=$('led').getContext('2d'),f=new Array(32).fill(0),now=performance.now(),d=new Date();
+  const s=calme?[]:[...document.querySelectorAll('[data-i]')].filter(x=>x.checked&&(+x.dataset.i===0||+x.dataset.i===6||pos.lat<=90)).map(x=>+x.dataset.i);
+  if(phase>=0&&!s.includes(phase)){phase=-1;tPhase=now;}
+  let c,o;
+  if(phase<0){c=cols(`${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`);o=Math.floor((32-c.length)/2);if(now-tPhase>5000&&s.length){phase=s[0];tPhase=now;}}
+  else{c=cols(EX(phase));o=32-Math.floor((now-tPhase)/+$('vit').value);if(o+c.length<0){const k=s.indexOf(phase);phase=s[k+1]??-1;tPhase=now;c=[];}}
+  c.forEach((b,i)=>{if(o+i>=0&&o+i<32)f[o+i]=b;});
+  const al=.25+.75*Math.pow((2*$('ijour').value+1)/32,.45);
+  g.fillStyle='#140808';g.fillRect(0,0,640,172);
+  for(let x=0;x<32;x++)for(let y=0;y<8;y++){g.beginPath();g.arc(26+x*18+Math.floor(x/8)*10,23+y*18,6.5,0,7);g.fillStyle='#2a1111';g.fill();if(f[x]>>y&1){g.fillStyle=`rgba(255,45,35,${al})`;g.fill();}}
+}
+
+/* ---------- Démarrage ---------- */
+INFOS.forEach((t,i)=>{const l=document.createElement('label');l.className='ligne';const c=document.createElement('input');c.type='checkbox';c.dataset.i=i;l.append(t,c);$('infos').append(l);c.onchange=maj;});
+document.querySelectorAll('[data-r]').forEach(x=>x.addEventListener('input',maj));
+$('co').onclick=connecter;$('deco').onclick=()=>quitter();$('ok').onclick=enregistrer;
+$('scan').onclick=chercher;$('testw').onclick=testerWifi;$('chv').onclick=chercherVille;
+$('ville').onkeydown=e=>{if(e.key==='Enter')chercherVille();};
+$('voir').onchange=()=>$('mdp').type=$('voir').checked?'text':'password';
+$('ssid').onchange=()=>$('blocAutre').hidden=$('ssid').value!=='\u0000';
+document.querySelectorAll('[data-essai]').forEach(b=>b.onclick=()=>lien.ecrire('ordre','essai\n'+b.dataset.essai).then(()=>dire('msys','')).catch(()=>dire('lien','Commande non transmise, réessayez.','ko')));
+$('reboot').onclick=()=>{if(confirm('Redémarrer l\'horloge ?'))lien.ecrire('ordre','reboot').catch(()=>{});};
+$('usine').onclick=async()=>{if(!confirm('Effacer le WiFi, les réglages et les téléphones appairés ?'))return;
+  try{await lien.ecrire('ordre','usine');}catch(e){}
+  quitter('Horloge effacée. Supprimez aussi « Horloge » dans les paramètres Bluetooth du téléphone avant de vous reconnecter.');};
+setInterval(dessiner,40);
+if(!navigator.bluetooth&&!location.search.includes('demo')){$('co').disabled=true;dire('mco','Ce navigateur ne gère pas le Bluetooth. Ouvrez cette page avec Chrome sur Android.','ko');}
+if('serviceWorker'in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
