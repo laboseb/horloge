@@ -1,5 +1,5 @@
 // Page disponible hors ligne : réseau d'abord, copie locale sinon.
-const CACHE='horloge-21', FICHIERS=['./','index.html','manifest.webmanifest','icone-192.png','icone-512.png'];
+const CACHE='horloge-21b', FICHIERS=['./','index.html','manifest.webmanifest','icone-192.png','icone-512.png'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(FICHIERS)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x.startsWith('horloge-')&&x!==CACHE).map(x=>caches.delete(x)))).then(()=>self.clients.claim())));
 self.addEventListener('fetch',e=>{
