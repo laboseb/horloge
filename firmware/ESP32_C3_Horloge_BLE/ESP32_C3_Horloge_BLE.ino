@@ -2,7 +2,7 @@
 //  ESP32-C3 - HORLOGE NTP / DATE / METEO - reglages par Bluetooth (BLE)
 //  Afficheur 4 matrices MAX7219 FC16 (32 x 8)
 //
-//  Version 21 - 23/12/2026
+//  Version 22 - 23/12/2026
 //
 //  Cablage : CLK=GPIO4  DIN=GPIO6  CS=GPIO7  VCC=5V  GND=GND
 //
@@ -15,6 +15,30 @@
 //
 //  AUCUN identifiant WiFi dans ce fichier : il est saisi depuis le telephone,
 //  puis conserve dans la memoire flash (NVS). Ce fichier peut etre publie.
+// ============================================================================
+//
+//  COMMENT LE PROGRAMME EST ORGANISE
+//  ---------------------------------
+//  Trois activites tournent en parallele :
+//    1. loop()          : affichage, luminosite, reglages recus, mise a jour WiFi.
+//                         C'est la SEULE a dessiner sur les matrices.
+//    2. tacheReseau()   : WiFi, heure NTP, meteo, EDF Tempo. Elle peut attendre
+//                         plusieurs secondes sans figer l'affichage.
+//    3. tache Bluetooth : fournie par le core. Elle depose les messages du
+//                         telephone dans une file, que loop() traite ensuite.
+//
+//  Deroulement de l'affichage (enum Etat) :
+//    INTRO -> ATTENTE ("WiFi ??" ou "--:--") -> NTPOK -> HEURE <-> INFO
+//    CODE s'intercale quand un telephone demande l'appairage.
+//
+//  POUR PERSONNALISER
+//    Texte d'accueil      : setup(), defiler("LaboSeb Sync. WIFI")
+//    Reglages d'usine     : struct Reglages
+//    Fuseau, serveurs NTP : FUSEAU, NTP1, NTP2
+//    Textes des infos     : texteInfo()
+//    Dessin des chiffres  : test_sba_Fonts_Data.h (1 octet par colonne, bit 0 = haut)
+//
+//  MISE A JOUR PAR WIFI (OTA) : voir gererOta(), et le chapitre 6 du guide PDF.
 // ============================================================================
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -30,7 +54,7 @@
 #include <atomic>
 #include "test_sba_Fonts_Data.h"
 
-#define VERSION_PROG 21
+#define VERSION_PROG 22
 
 // --- Afficheur --------------------------------------------------------------
 #define PIN_CLK 4
@@ -135,12 +159,16 @@ void afficheurActif(bool actif) {
   SPI.endTransaction();
 }
 
+// Appelee par la minuterie : alterne phase allumee et phase eteinte.
+// L'oeil ne voit qu'une lumiere plus faible (200 cycles par seconde).
 void surTimerPwm(void*) {
   pwmOn = !pwmOn;
   afficheurActif(pwmOn);
   esp_timer_start_once(timerPwm, pwmOn ? pwmTon : pwmToff);
 }
 
+// Applique une luminosite : intensite MAX7219 (0..15) + % de temps allume.
+// Ne fait rien si le reglage est deja en place.
 void appliquerLum(int intensite, int duty, int periodeMs) {
   if (intensite == appInt && duty == appDuty && periodeMs == appPer) return;
   appInt = intensite; appDuty = duty; appPer = periodeMs;
@@ -159,6 +187,8 @@ bool dansPlage(int m, int debut, int fin) {
   return (debut <= fin) ? (m >= debut && m < fin) : (m >= debut || m < fin);
 }
 
+// Choisit la luminosite selon l'heure : nuit, aube ou jour.
+// Priorites : code d'appairage, puis essai demande par le telephone, puis plage.
 void gererLuminosite(bool heureOk, const struct tm& t) {
   int mode = 0;                              // 0 jour, 1 nuit, 3 aube
   if (heureOk) {
@@ -179,6 +209,8 @@ void gererLuminosite(bool heureOk, const struct tm& t) {
 // ============================================================================
 //  REGLAGES : texte "cle=valeur" (une par ligne)
 // ============================================================================
+// Ecrit tous les reglages en texte. secret = true pour l'enregistrement en flash ;
+// false pour le telephone (le mot de passe de mise a jour devient "*").
 String reglagesEnTexte(bool secret) {
   char b[LG_MSG];
   snprintf(b, sizeof(b),
@@ -190,6 +222,7 @@ String reglagesEnTexte(bool secret) {
   return String(b);
 }
 
+// Les trois fonctions suivantes verifient une valeur recue avant de l'accepter.
 bool lireEntier(const char* v, int mini, int maxi, int& r) {
   char* fin;
   long x = strtol(v, &fin, 10);
@@ -249,6 +282,7 @@ bool appliquerTexte(const char* txt, Reglages& cible) {
   return true;
 }
 
+// Copie pour la tache reseau ce dont elle a besoin (commune, infos cochees).
 void partagerReglages() {
   xSemaphoreTake(verrou, portMAX_DELAY);
   if (pLat != regl.lat || pLon != regl.lon) { meteo.ok = false; meteo.airOk = false; }
@@ -259,6 +293,7 @@ void partagerReglages() {
 // ============================================================================
 //  RESEAU (tache separee : l'affichage ne se fige jamais)
 // ============================================================================
+// Traduit le code d'echec WiFi de l'ESP32 en texte lisible.
 const char* texteRaison(int r) {
   switch (r) {
     case 0:   return "pas de reponse";
@@ -269,10 +304,12 @@ const char* texteRaison(int r) {
   }
 }
 
+// Appelee par le systeme a chaque deconnexion : on retient la raison.
 void surEvenementWifi(arduino_event_id_t, arduino_event_info_t info) {
   wRaison = info.wifi_sta_disconnected.reason;
 }
 
+// Tente 3 connexions de 12 s au plus. Renvoie true si le WiFi est etabli.
 bool connecter(const char* ssid, const char* pass) {
   int raison = 0;
   for (int essai = 1; essai <= 3; essai++) {
@@ -301,6 +338,7 @@ bool connecter(const char* ssid, const char* pass) {
   return false;
 }
 
+// Conserve le WiFi en memoire flash : il survit aux coupures et aux mises a jour.
 void enregistrerWifi(const char* ssid, const char* pass) {
   xSemaphoreTake(verrou, portMAX_DELAY);
   strlcpy(wSsid, ssid, sizeof(wSsid));
@@ -314,6 +352,7 @@ void enregistrerWifi(const char* ssid, const char* pass) {
   }
 }
 
+// Prepare pour le telephone la liste "nom <tab> signal <tab> protege".
 void chercherReseaux() {
   int avant = wEtat;
   wEtat = NET_SCAN;
@@ -371,6 +410,7 @@ bool jsonValeur(const String& s, const char* section, const char* cle, int n, St
   return r.length() && r != "null";
 }
 
+// Telecharge une page HTTPS dans "corps". Renvoie false au moindre probleme.
 bool telecharger(const String& url, String& corps) {
   NetworkClientSecure client;
   client.setInsecure();                      // donnees publiques, aucun secret envoye
@@ -387,6 +427,8 @@ bool telecharger(const String& url, String& corps) {
   return ok && corps.length();
 }
 
+// Interroge Open-Meteo : meteo, puis qualite de l'air si elle est cochee.
+// Les valeurs ne sont remplacees que si la reponse est complete.
 bool majMeteo(double lat, double lon, int infos) {
   bool tout = true;
   String c, v;
@@ -427,6 +469,7 @@ bool majMeteo(double lat, double lon, int infos) {
   return tout;
 }
 
+// Couleur EDF Tempo de demain (option de contrat EDF : bleu, blanc, rouge).
 bool majTempo() {
   String c, v;
   if (!telecharger("https://www.calendrier-tempo.fr/api/tomorrow", c)) return false;
@@ -442,6 +485,8 @@ bool majTempo() {
   return true;
 }
 
+// Tache reseau : traite les ordres recus, garde le WiFi connecte, relance NTP
+// a chaque connexion, puis rafraichit meteo (15 min) et Tempo (30 min).
 void tacheReseau(void*) {
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
@@ -529,6 +574,7 @@ void deposer(bool config, BLECharacteristic& c) {
   if (xQueueSend(fileMsg, &m, 0) != pdTRUE && config) { cfgRes = 2; cfgSeq = cfgSeq + 1; }
 }
 
+// Etat courant lu par le telephone toutes les 2 secondes.
 String etatEnTexte() {
   char ssid[33], err[40];
   long age = -1;
@@ -548,6 +594,8 @@ String etatEnTexte() {
   return String(b);
 }
 
+// Demarre le Bluetooth : nom, code d'appairage aleatoire, 4 caracteristiques.
+// Toutes exigent un telephone appaire avec le code affiche sur les LED.
 void demarrerBluetooth() {
   BTStatus st = BLE.begin(nomHorloge);
   if (!st) { Serial.printf("[BLE] ECHEC : %s\n", st.toString()); return; }
@@ -602,6 +650,7 @@ void demarrerBluetooth() {
   Serial.printf("[BLE] Pret, nom : %s\n", nomHorloge);
 }
 
+// Transmet un ordre a la tache reseau.
 void envoyerNet(int op, const char* ssid = "", const char* pass = "") {
   OrdreNet o;
   o.op = op;
@@ -611,6 +660,7 @@ void envoyerNet(int op, const char* ssid = "", const char* pass = "") {
   if (xQueueSend(fileNet, &o, 0) != pdTRUE && op == O_WIFI) wEssai = 3;
 }
 
+// Execute un ordre du telephone : scan, wifi, oubli, meteo, essai, reboot, usine.
 void traiterOrdre(char* txt) {
   char* arg = strchr(txt, '\n');
   if (arg) *arg++ = 0;
@@ -639,6 +689,7 @@ void traiterOrdre(char* txt) {
   }
 }
 
+// Traite les messages deposes par la tache Bluetooth et met a jour l'etat.
 void gererBluetooth() {
   static Message m;
   while (xQueueReceive(fileMsg, &m, 0) == pdTRUE) {
@@ -684,6 +735,7 @@ uint32_t tEtat = 0;
 int      derniereSec = -1, infoCour = -1;
 char     bufTexte[24], bufDefil[96];         // MD_Parola garde un pointeur dessus
 
+// Texte immobile et centre : 32 colonnes au maximum, sinon il est coupe.
 void afficherFixe(const char* t) {
   strlcpy(bufTexte, t, sizeof(bufTexte));
   P.displayClear();
@@ -691,6 +743,7 @@ void afficherFixe(const char* t) {
   P.print(bufTexte);
 }
 
+// Texte defilant, de droite a gauche. La fin est signalee par displayAnimate().
 void defiler(const char* t) {
   strlcpy(bufDefil, t, sizeof(bufDefil));
   P.displayClear();
@@ -700,6 +753,7 @@ void defiler(const char* t) {
 const char* const JOURS[] = {"Dimanche", "Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi"};
 const char* const MOIS[] = {"Jan.", "Fev.", "Mar.", "Avr.", "Mai", "Juin", "Juil.", "Aou.", "Sep.", "Oct.", "Nov.", "Dec."};
 
+// \xE9, \xE8, \xEA = lettres accentuees dans la police (codage Latin-1).
 const char* texteAir(int a) {                // indice europeen
   if (a <= 20) return "bon";
   if (a <= 40) return "moyen";
@@ -730,11 +784,12 @@ bool texteInfo(int i, const struct tm& t, char* b, size_t n) {
     case 5: frais = m.airOk && millis() - m.tAir < PERIME;
             if (frais) snprintf(b, n, "Air %s", texteAir(m.air)); return frais;
     case 6: frais = m.tempoOk && millis() - m.tTempo < PERIME;
-            if (frais) snprintf(b, n, "Tempo demain %s", m.tempo); return frais;
+            if (frais) snprintf(b, n, "EDF Tempo demain : %s", m.tempo); return frais;
   }
   return false;
 }
 
+// Change l'etat de l'affichage et remet son chronometre a zero.
 void allerA(Etat e) { etat = e; tEtat = millis(); derniereSec = -1; }
 
 // Lance l'information suivante, ou revient a l'heure s'il n'y en a plus
@@ -747,6 +802,7 @@ void infoSuivante(const struct tm& t) {
   allerA(HEURE);
 }
 
+// Coeur de l'affichage, appele a chaque tour de loop() ; ne bloque jamais.
 void gererAffichage(bool heureOk, const struct tm& t) {
   static int32_t codeVu = -1;
   int32_t code = codeBle;
@@ -772,12 +828,22 @@ void gererAffichage(bool heureOk, const struct tm& t) {
 
     case ATTENTE:                            // heure pas encore connue
       if (heureOk) { afficherFixe("NTP OK"); allerA(NTPOK); break; }
-      if (derniereSec == -1) { afficherFixe("--:--"); derniereSec = 0; }
+      {
+        // Pas de WiFi : "WiFi ??".  WiFi present mais heure pas encore recue : "--:--".
+        // \x01 est un caractere vide de la police : il elargit l'espace d'une colonne,
+        // car un vrai espace ferait depasser le texte des 32 colonnes.
+        const char* voulu = (wEtat == NET_OK) ? "--:--" : "WiFi\x01??";
+        if (derniereSec == -1 || (derniereSec == 0 && strcmp(voulu, bufTexte))) {
+          afficherFixe(voulu);
+          derniereSec = 0;
+        }
+      }
       if (derniereSec == 0 && depuis > 5000) {
         char b[64];
         snprintf(b, sizeof(b), "%s : reglage par Bluetooth", nomHorloge);
         defiler(wEtat == NET_AUCUN ? b :
-                wEtat == NET_ECHEC ? "WiFi : echec de connexion" : "Connexion WiFi");
+                wEtat == NET_ECHEC ? "WiFi : echec de connexion" :
+                wEtat == NET_OK ? "Attente de l'heure Internet" : "Connexion WiFi");
         derniereSec = 1;
       }
       if (derniereSec == 1 && P.displayAnimate()) allerA(ATTENTE);
@@ -809,6 +875,11 @@ void gererAffichage(bool heureOk, const struct tm& t) {
 // ============================================================================
 //  MISE A JOUR DU PROGRAMME PAR WIFI (active si un mot de passe est defini)
 // ============================================================================
+// Quand un mot de passe est defini depuis le telephone, l'horloge devient un "port
+// reseau" dans l'IDE Arduino (Outils > Port > Horloge-XXXX). L'IDE compile ce
+// fichier .ino et l'envoie par WiFi. La nouvelle version est ecrite dans une
+// seconde zone de memoire : si le transfert echoue, l'ancienne reste active.
+// WiFi, reglages et telephones appaires sont conserves.
 void gererOta() {
   static bool actif = false;
   static char mdp[33] = "";
@@ -819,7 +890,7 @@ void gererOta() {
     ArduinoOTA.setHostname(nomHorloge);
     ArduinoOTA.setPassword(mdp);
     ArduinoOTA.onStart([]() { appliquerLum(2, 100, 5); afficherFixe("MAJ..."); });
-    ArduinoOTA.onEnd([]() { afficherFixe("MAJ OK"); });
+    ArduinoOTA.onEnd([]() { afficherFixe("OK !"); });
     ArduinoOTA.onError([](ota_error_t) { infoCour = -1; allerA(HEURE); });
     ArduinoOTA.begin();
     actif = true;
@@ -831,6 +902,7 @@ void gererOta() {
 // ============================================================================
 //  SETUP / LOOP
 // ============================================================================
+// Execute une seule fois a la mise sous tension.
 void setup() {
   Serial.begin(115200);
   delay(1500);
@@ -877,6 +949,7 @@ void setup() {
   Serial.printf("[Sys] Pret, RAM libre %lu octets\n", (unsigned long)ESP.getFreeHeap());
 }
 
+// Tourne en permanence, environ 500 fois par seconde.
 void loop() {
   struct tm t = {};
   time_t maintenant = time(nullptr);
