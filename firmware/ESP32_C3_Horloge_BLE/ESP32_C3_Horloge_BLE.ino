@@ -2,7 +2,7 @@
 //  ESP32-C3 - HORLOGE NTP / DATE / METEO - reglages par Bluetooth (BLE)
 //  Afficheur 4 matrices MAX7219 FC16 (32 x 8)
 //
-//  Version 20 - 23/12/2026
+//  Version 21 - 23/12/2026
 //
 //  Cablage : CLK=GPIO4  DIN=GPIO6  CS=GPIO7  VCC=5V  GND=GND
 //
@@ -30,7 +30,7 @@
 #include <atomic>
 #include "test_sba_Fonts_Data.h"
 
-#define VERSION_PROG 20
+#define VERSION_PROG 21
 
 // --- Afficheur --------------------------------------------------------------
 #define PIN_CLK 4
@@ -68,6 +68,7 @@ struct Reglages {
 Reglages regl;                               // modifie uniquement par loop()
 
 Preferences prefs;
+char nomHorloge[16] = "Horloge";           // complete par la fin de l'adresse MAC : Horloge-A1B2
 SemaphoreHandle_t verrou;                    // protege les donnees partagees ci-dessous
 
 // --- Donnees partagees entre loop() et la tache reseau ----------------------
@@ -445,7 +446,7 @@ void tacheReseau(void*) {
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);              // la reconnexion est geree ici
-  WiFi.setHostname("horloge");
+  WiFi.setHostname(nomHorloge);
   WiFi.onEvent(surEvenementWifi, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   // Ne PAS appeler WiFi.setSleep(false) : interdit quand le Bluetooth est actif.
   char ssid[33], pass[65];
@@ -548,7 +549,7 @@ String etatEnTexte() {
 }
 
 void demarrerBluetooth() {
-  BTStatus st = BLE.begin("Horloge");
+  BTStatus st = BLE.begin(nomHorloge);
   if (!st) { Serial.printf("[BLE] ECHEC : %s\n", st.toString()); return; }
 
   BLESecurity sec = BLE.getSecurity();
@@ -593,12 +594,12 @@ void demarrerBluetooth() {
   if (!st) { Serial.printf("[BLE] ECHEC serveur : %s\n", st.toString()); return; }
   BLEAdvertising adv = BLE.getAdvertising();
   adv.addServiceUUID(BLEUUID(UUID_SERVICE));
-  adv.setScanResponse(true);                       // le nom "Horloge"
+  adv.setScanResponse(true);                       // le nom "Horloge-XXXX"
   adv.setInterval(300, 500);
   st = adv.start();
   if (!st) { Serial.printf("[BLE] ECHEC annonce : %s\n", st.toString()); return; }
   bleOk = true;
-  Serial.println("[BLE] Pret, nom : Horloge");
+  Serial.printf("[BLE] Pret, nom : %s\n", nomHorloge);
 }
 
 void envoyerNet(int op, const char* ssid = "", const char* pass = "") {
@@ -773,7 +774,9 @@ void gererAffichage(bool heureOk, const struct tm& t) {
       if (heureOk) { afficherFixe("NTP OK"); allerA(NTPOK); break; }
       if (derniereSec == -1) { afficherFixe("--:--"); derniereSec = 0; }
       if (derniereSec == 0 && depuis > 5000) {
-        defiler(wEtat == NET_AUCUN ? "WiFi : reglage par Bluetooth" :
+        char b[64];
+        snprintf(b, sizeof(b), "%s : reglage par Bluetooth", nomHorloge);
+        defiler(wEtat == NET_AUCUN ? b :
                 wEtat == NET_ECHEC ? "WiFi : echec de connexion" : "Connexion WiFi");
         derniereSec = 1;
       }
@@ -813,7 +816,7 @@ void gererOta() {
   if (actif && (!voulu || strcmp(mdp, regl.ota))) { ArduinoOTA.end(); actif = false; }
   if (voulu && !actif) {
     strcpy(mdp, regl.ota);
-    ArduinoOTA.setHostname("horloge");
+    ArduinoOTA.setHostname(nomHorloge);
     ArduinoOTA.setPassword(mdp);
     ArduinoOTA.onStart([]() { appliquerLum(2, 100, 5); afficherFixe("MAJ..."); });
     ArduinoOTA.onEnd([]() { afficherFixe("MAJ OK"); });
@@ -832,6 +835,11 @@ void setup() {
   Serial.begin(115200);
   delay(1500);
   Serial.printf("\n=== Horloge ESP32-C3 Bluetooth v%d ===\n", VERSION_PROG);
+
+  // Nom propre a chaque carte : plusieurs horloges peuvent cohabiter
+  uint64_t mac = ESP.getEfuseMac();
+  snprintf(nomHorloge, sizeof(nomHorloge), "Horloge-%02X%02X",
+           (unsigned)((mac >> 32) & 0xFF), (unsigned)((mac >> 40) & 0xFF));
 
   verrou  = xSemaphoreCreateMutex();
   fileMsg = xQueueCreate(3, sizeof(Message));

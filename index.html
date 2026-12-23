@@ -148,7 +148,7 @@ class Demo{
     this.cf='aube=330\njour=420\nnuit=1380\niaube=1\nijour=2\ngnuit=25\nper=5\nduree=30\nvit=40\ninfos=7\nlat=999.0000\nlon=999.0000\nville=\nota=\n';}
   async lire(k){await pause(40);
     if(k==='config')return this.cf;if(k==='reseaux')return 'MaisonExemple\t-48\t1\nVoisin\t-80\t1\n';
-    return `v=20\nwifi=${this.s.wifi}\nssid=${this.s.ssid}\nip=192.168.1.50\nrssi=-58\nerr=\nessai=${this.s.essai}\nscan=${this.s.scan}\ncfg=${this.s.cfg}\ncfgseq=${this.s.cfgseq}\nntp=1\nup=${Math.floor((Date.now()-this.t)/1000)}\nram=110000\nmeteo=4\n`;}
+    return `v=21\nwifi=${this.s.wifi}\nssid=${this.s.ssid}\nip=192.168.1.50\nrssi=-58\nerr=\nessai=${this.s.essai}\nscan=${this.s.scan}\ncfg=${this.s.cfg}\ncfgseq=${this.s.cfgseq}\nntp=1\nup=${Math.floor((Date.now()-this.t)/1000)}\nram=110000\nmeteo=4\n`;}
   async ecrire(k,t){await pause(40);
     if(k==='config'){this.cf=t.replace(/ota=.+/,'ota=*');this.s.cfg=1;this.s.cfgseq++;}
     else if(t==='scan')setTimeout(()=>this.s.scan++,900);
@@ -170,6 +170,8 @@ async function lireAvecCode(l){
 
 function dire(id,t,c=''){$(id).textContent=t;$(id).className='msg '+c;}
 
+const nomDe=l=>(l.dev&&l.dev.name)||'Horloge';
+
 async function connecter(){
   if(occupe)return;occupe=true;$('co').disabled=true;$('code').hidden=true;
   try{
@@ -187,7 +189,7 @@ async function connecter(){
     const t=await lireAvecCode(l);
     lien=l;remplir(lire(t));
     $('accueil').hidden=true;$('app').hidden=false;$('sauver').hidden=false;$('deco').hidden=false;
-    dire('lien',l instanceof Demo?'Mode démonstration : aucune horloge connectée.':'Horloge connectée.','ok');
+    dire('lien',l instanceof Demo?'Mode démonstration : aucune horloge connectée.':nomDe(l)+' connectée.','ok');
     dire('mco','');
     suivre();
   }catch(e){
@@ -204,7 +206,7 @@ async function perdu(){
   if(l instanceof Lien){
     for(let i=0;i<8&&voulu;i++){
       await pause(2000);
-      try{await l.ouvrir();await l.lire('etat');dire('lien','Horloge connectée.','ok');suivre();return;}catch(e){}
+      try{await l.ouvrir();await l.lire('etat');dire('lien',nomDe(l)+' connectée.','ok');suivre();return;}catch(e){}
     }
   }
   if(voulu)quitter('Liaison perdue. Reconnectez-vous.');
