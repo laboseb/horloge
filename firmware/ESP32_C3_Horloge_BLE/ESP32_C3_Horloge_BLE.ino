@@ -2,7 +2,7 @@
 //  ESP32-C3 - HORLOGE NTP / DATE / METEO - reglages par Bluetooth (BLE)
 //  Afficheur 4 matrices MAX7219 FC16 (32 x 8)
 //
-//  Version 22 - 23/12/2026
+//  Version 23 - 01/01/2027
 //
 //  Cablage : CLK=GPIO4  DIN=GPIO6  CS=GPIO7  VCC=5V  GND=GND
 //
@@ -52,9 +52,10 @@
 #include <esp_timer.h>
 #include <time.h>
 #include <atomic>
+#include <memory>
 #include "test_sba_Fonts_Data.h"
 
-#define VERSION_PROG 22
+#define VERSION_PROG 23
 
 // --- Afficheur --------------------------------------------------------------
 #define PIN_CLK 4
@@ -76,6 +77,7 @@ const char* NTP2 = "time.nist.gov";
 #define UUID_RESEAUX "7a1c0005-5b0e-4f6d-9a53-8c2f1e6d4b10"   // lecture
 
 // --- Reglages (valeurs d'usine) ---------------------------------------------
+#define NB_INFOS 9
 struct Reglages {
   int aube = 330, jour = 420, nuit = 1380;   // minutes : 05h30, 07h00, 23h00
   int iAube = 1, iJour = 2;                  // intensites MAX7219 0..15
@@ -83,8 +85,13 @@ struct Reglages {
   int periode = 5;                           // decoupage : 5 ms (200 Hz) ou 10 ms (100 Hz)
   int duree = 30;                            // secondes d'heure fixe
   int vitesse = 40;                          // ms par colonne de defilement
-  int infos = 0x07;                          // bit0 date, 1 temp, 2 pluie, 3 demain,
-                                             // 4 soleil, 5 air, 6 Tempo
+  int infos = 0x187;                         // bit0 date, 1 temp, 2 pluie, 3 demain,
+                                             // 4 soleil, 5 air, 6 Tempo, 7 vent, 8 QNH
+  int freq[NB_INFOS] = {5, 2, 5, 15, 30, 30, 30, 5, 15};  // minutes entre deux passages,
+                                             // meme ordre ; 0 = le plus souvent possible
+  int source = 1;                            // 0 Open-Meteo auto, 1 Meteo-France, 2 MET Norway
+  int noeuds = 0;                            // vent : 0 = km/h, 1 = noeuds (kt)
+  int rafales = 0;                           // 1 = ajouter les rafales
   double lat = 999, lon = 999;               // 999 = commune non choisie
   char ville[33] = "";
   char ota[33] = "";                         // mot de passe de mise a jour WiFi
@@ -96,14 +103,19 @@ char nomHorloge[16] = "Horloge";           // complete par la fin de l'adresse M
 SemaphoreHandle_t verrou;                    // protege les donnees partagees ci-dessous
 
 // --- Donnees partagees entre loop() et la tache reseau ----------------------
+#define RIEN -999                            // mesure absente
 struct Meteo {
   bool ok = false, airOk = false, tempoOk = false;
   uint32_t t = 0, tAir = 0, tTempo = 0;
-  int temp = 0, pluie = -1, mini = 0, maxi = 0, air = 0;
-  char lever[6] = "", coucher[6] = "", tempo[8] = "";
+  int temp = 0, mini = RIEN, maxi = RIEN, air = RIEN;
+  int pluie = RIEN;                          // risque en %, si la source le donne
+  int pluieMm = RIEN;                        // sinon quantite, en dixiemes de mm
+  int ventDir = RIEN, vent = RIEN, rafale = RIEN;   // degres (d'ou il vient), km/h
+  int qnh = RIEN;                            // hPa
+  char tempo[8] = "";
 } meteo;
 double pLat = 999, pLon = 999;               // copies pour la tache reseau
-int    pInfos = 0;
+int    pInfos = 0, pSource = 1;
 char   wSsid[33] = "", wPass[65] = "";       // WiFi enregistre
 char   wErreur[40] = "";
 String txtReseaux;
@@ -114,6 +126,11 @@ std::atomic<int> wEssai{0};                    // 0 rien, 1 en cours, 2 reussi, 
 std::atomic<int> nScan{0};
 std::atomic<int> wRaison{0};
 std::atomic<bool> demandeNtp{false};
+// Diagnostic affiche dans la page : pourquoi la meteo manque
+enum { D_ATTENTE, D_OK, D_COMMUNE, D_MEMOIRE, D_SERVEUR, D_REPONSE };
+std::atomic<int> diagMeteo{D_ATTENTE}, diagAir{D_ATTENTE};
+std::atomic<int> codeMeteo{0}, srcMeteo{-1};   // dernier code, source qui a repondu
+std::atomic<bool> demandeClin{false};          // clignotement de confirmation
 
 // --- Etats de l'affichage (declares ici : l'IDE Arduino l'exige) -------------
 enum Etat { INTRO, ATTENTE, NTPOK, HEURE, INFO, CODE };
@@ -145,6 +162,7 @@ std::atomic<uint32_t> pwmTon{0}, pwmToff{0};
 int appInt = -1, appDuty = -1, appPer = -1;  // valeurs appliquees
 int      essaiMode = -1;                     // essai : 0 jour, 1 nuit, 3 aube
 uint32_t essaiFin = 0;
+int      clinPas = -1;                       // confirmation en cours, -1 = non
 
 // Marche/arret des 4 MAX7219 (registre 0x0C), trame SPI independante de
 // MD_MAX72XX : beginTransaction() verrouille le bus, donc pas de collision.
@@ -201,6 +219,7 @@ void gererLuminosite(bool heureOk, const struct tm& t) {
     else mode = essaiMode;
   }
   if (codeBle >= 0)   appliquerLum(max(regl.iJour, 2), 100, 5);   // code toujours lisible
+  else if (mode == 1 && regl.gNuit == 0 && clinPas >= 0) appliquerLum(0, 100, 5);
   else if (mode == 1) appliquerLum(0, regl.gNuit, regl.periode);
   else if (mode == 3) appliquerLum(regl.iAube, 100, 5);
   else                appliquerLum(regl.iJour, 100, 5);
@@ -212,12 +231,16 @@ void gererLuminosite(bool heureOk, const struct tm& t) {
 // Ecrit tous les reglages en texte. secret = true pour l'enregistrement en flash ;
 // false pour le telephone (le mot de passe de mise a jour devient "*").
 String reglagesEnTexte(bool secret) {
-  char b[LG_MSG];
+  char b[LG_MSG], f[40] = "";
+  for (int i = 0; i < NB_INFOS; i++) {
+    size_t n = strlen(f);
+    snprintf(f + n, sizeof(f) - n, i ? ",%d" : "%d", regl.freq[i]);
+  }
   snprintf(b, sizeof(b),
            "aube=%d\njour=%d\nnuit=%d\niaube=%d\nijour=%d\ngnuit=%d\nper=%d\n"
-           "duree=%d\nvit=%d\ninfos=%d\nlat=%.4f\nlon=%.4f\nville=%s\nota=%s\n",
+           "duree=%d\nvit=%d\ninfos=%d\nfreq=%s\nsrc=%d\nkt=%d\nraf=%d\nlat=%.4f\nlon=%.4f\nville=%s\nota=%s\n",
            regl.aube, regl.jour, regl.nuit, regl.iAube, regl.iJour, regl.gNuit, regl.periode,
-           regl.duree, regl.vitesse, regl.infos, regl.lat, regl.lon, regl.ville,
+           regl.duree, regl.vitesse, regl.infos, f, regl.source, regl.noeuds, regl.rafales, regl.lat, regl.lon, regl.ville,
            secret ? regl.ota : (regl.ota[0] ? "*" : ""));
   return String(b);
 }
@@ -246,6 +269,18 @@ bool lireTexte(const char* v, char* r, size_t taille) {
   return true;
 }
 
+// Liste "5,2,5,..." : une frequence de 0 a 60 minutes par information
+bool lireFrequences(const char* v, int* r) {
+  for (int i = 0; i < NB_INFOS; i++) {
+    char* fin;
+    long x = strtol(v, &fin, 10);
+    if (fin == v || x < 0 || x > 60 || *fin != (i < NB_INFOS - 1 ? ',' : 0)) return false;
+    r[i] = (int)x;
+    v = fin + 1;
+  }
+  return true;
+}
+
 // Tout ou rien : une seule valeur incorrecte et rien n'est modifie.
 bool appliquerTexte(const char* txt, Reglages& cible) {
   Reglages r = cible;
@@ -266,7 +301,11 @@ bool appliquerTexte(const char* txt, Reglages& cible) {
     else if (!strcmp(l, "per"))   ok = lireEntier(v, 5, 10, r.periode) && (r.periode == 5 || r.periode == 10);
     else if (!strcmp(l, "duree")) ok = lireEntier(v, 5, 600, r.duree);
     else if (!strcmp(l, "vit"))   ok = lireEntier(v, 20, 100, r.vitesse);
-    else if (!strcmp(l, "infos")) ok = lireEntier(v, 0, 127, r.infos);
+    else if (!strcmp(l, "infos")) ok = lireEntier(v, 0, 511, r.infos);
+    else if (!strcmp(l, "freq"))  ok = lireFrequences(v, r.freq);
+    else if (!strcmp(l, "src"))   ok = lireEntier(v, 0, 2, r.source);
+    else if (!strcmp(l, "kt"))    ok = lireEntier(v, 0, 1, r.noeuds);
+    else if (!strcmp(l, "raf"))   ok = lireEntier(v, 0, 1, r.rafales);
     else if (!strcmp(l, "lat"))   ok = lireDecimal(v, -90, 90, r.lat) || lireDecimal(v, 999, 999, r.lat);
     else if (!strcmp(l, "lon"))   ok = lireDecimal(v, -180, 180, r.lon) || lireDecimal(v, 999, 999, r.lon);
     else if (!strcmp(l, "ville")) ok = lireTexte(v, r.ville, sizeof(r.ville));
@@ -286,7 +325,7 @@ bool appliquerTexte(const char* txt, Reglages& cible) {
 void partagerReglages() {
   xSemaphoreTake(verrou, portMAX_DELAY);
   if (pLat != regl.lat || pLon != regl.lon) { meteo.ok = false; meteo.airOk = false; }
-  pLat = regl.lat; pLon = regl.lon; pInfos = regl.infos;
+  pLat = regl.lat; pLon = regl.lon; pInfos = regl.infos; pSource = regl.source;
   xSemaphoreGive(verrou);
 }
 
@@ -410,69 +449,246 @@ bool jsonValeur(const String& s, const char* section, const char* cle, int n, St
   return r.length() && r != "null";
 }
 
-// Telecharge une page HTTPS dans "corps". Renvoie false au moindre probleme.
-bool telecharger(const String& url, String& corps) {
-  NetworkClientSecure client;
-  client.setInsecure();                      // donnees publiques, aucun secret envoye
-  client.setHandshakeTimeout(15);
+// Execute une requete deja preparee ; la reponse va dans corps, ou au fil de l'eau
+// dans puits. Renvoie le code HTTP (200 = bon), ou un nombre negatif.
+int lancerRequete(NetworkClient& client, const String& url, String* corps, Stream* puits) {
   HTTPClient http;
   http.setConnectTimeout(8000);
   http.setTimeout(8000);
-  if (!http.begin(client, url)) return false;
+  http.setUserAgent("HorlogeLED/23 https://github.com/laboseb/horloge");   // exige par MET Norway
+  if (!http.begin(client, url)) return -100;
   int code = http.GET();
-  bool ok = (code == HTTP_CODE_OK) && http.getSize() < 8000;
-  if (ok) corps = http.getString();
+  if (code == HTTP_CODE_OK) {
+    if (puits) http.writeToStream(puits);
+    else if (http.getSize() < 8000) *corps = http.getString();
+  }
   http.end();
-  if (!ok) Serial.printf("[Net] Echec (code %d), RAM libre %lu\n", code, (unsigned long)ESP.getFreeHeap());
-  return ok && corps.length();
+  return code;
 }
 
-// Interroge Open-Meteo : meteo, puis qualite de l'air si elle est cochee.
-// Les valeurs ne sont remplacees que si la reponse est complete.
-bool majMeteo(double lat, double lon, int infos) {
-  bool tout = true;
+// Telecharge une page. Le HTTPS demande environ 45 Ko de memoire, rare quand le
+// Bluetooth et le WiFi tournent ensemble. Si clairPermis, on reessaie donc en HTTP
+// simple, tres econome : les donnees meteo sont publiques.
+// diag recoit la cause d'un echec.
+bool telecharger(const char* adresse, String* corps, Stream* puits, bool clairPermis, int& diag) {
+  static int clairPendant = 0;               // evite de retenter le HTTPS a chaque fois
+  int code = 0;
+  diag = D_SERVEUR;
+  if (!(clairPermis && clairPendant > 0)) {
+    unsigned long bloc = ESP.getMaxAllocHeap();
+    char err[100] = "";
+    int e = 0;
+    {
+      NetworkClientSecure client;
+      client.setInsecure();                  // donnees publiques, aucun secret envoye
+      client.setHandshakeTimeout(15);
+      code = lancerRequete(client, String("https://") + adresse, corps, puits);
+      if (code < 0) e = client.lastError(err, sizeof(err));
+    }
+    if (code == HTTP_CODE_OK) { codeMeteo = code; diag = D_OK; return true; }
+    if (code < 0 && (bloc < 45000 || e == -0x7F00 || strstr(err, "alloc"))) diag = D_MEMOIRE;
+    Serial.printf("[Net] HTTPS : echec %d (%d %s), RAM libre %lu, plus grand bloc %lu\n",
+                  code, e, err, (unsigned long)ESP.getFreeHeap(), bloc);
+  }
+  if (clairPermis) {
+    NetworkClient client;
+    code = lancerRequete(client, String("http://") + adresse, corps, puits);
+    if (code == HTTP_CODE_OK) {
+      clairPendant = clairPendant > 0 ? clairPendant - 1 : 20;
+      codeMeteo = code; diag = D_OK;
+      return true;
+    }
+    clairPendant = 0;
+    Serial.printf("[Net] HTTP : echec %d\n", code);
+  }
+  codeMeteo = code;
+  return false;
+}
+
+// QNH : pression ramenee au niveau de la mer avec l'atmosphere standard (OACI),
+// a partir de la pression au sol (hPa) et de l'altitude (m). Arrondi a l'hectopascal
+// inferieur, comme en aeronautique. Valeur de MODELE : ne convient pas au vol.
+int calculerQnh(float sol, float altitude) {
+  return (int)floorf(powf(powf(sol, 0.190263f) + 8.417286e-5f * altitude, 1 / 0.190263f));
+}
+
+// --- Sources 0 et 1 : Open-Meteo (melange automatique, ou modeles Meteo-France)
+bool lireOpenMeteo(double lat, double lon, bool meteoFrance, Meteo& m, int& diag) {
+  char url[420];
+  snprintf(url, sizeof(url),
+           "api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&timezone=auto%s"
+           "&current=temperature_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m,surface_pressure"
+           "&hourly=precipitation_probability,precipitation&forecast_hours=1"
+           "&daily=temperature_2m_max,temperature_2m_min&forecast_days=2",
+           lat, lon, meteoFrance ? "&models=meteofrance_seamless" : "");
   String c, v;
-  String pos = "latitude=" + String(lat, 4) + "&longitude=" + String(lon, 4) + "&timezone=auto";
-  if (infos & 0x1E) {
-    Meteo m;
-    bool ok = telecharger("https://api.open-meteo.com/v1/forecast?" + pos +
-        "&current=temperature_2m&hourly=precipitation_probability&forecast_hours=1"
-        "&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset&forecast_days=2", c);
-    if (ok && (ok = jsonValeur(c, "current", "temperature_2m", 0, v))) m.temp = lroundf(v.toFloat());
-    if (ok && jsonValeur(c, "hourly", "precipitation_probability", 0, v)) m.pluie = v.toInt();
-    if (ok && (ok = jsonValeur(c, "daily", "temperature_2m_min", 1, v))) m.mini = lroundf(v.toFloat());
-    if (ok && (ok = jsonValeur(c, "daily", "temperature_2m_max", 1, v))) m.maxi = lroundf(v.toFloat());
-    if (ok && jsonValeur(c, "daily", "sunrise", 0, v) && v.length() >= 16) strlcpy(m.lever, v.c_str() + 11, 6);
-    if (ok && jsonValeur(c, "daily", "sunset", 0, v) && v.length() >= 16) strlcpy(m.coucher, v.c_str() + 11, 6);
-    if (ok) {
-      xSemaphoreTake(verrou, portMAX_DELAY);
-      if (lat == pLat && lon == pLon) {      // commune inchangee entre-temps
-        meteo.temp = m.temp; meteo.pluie = m.pluie; meteo.mini = m.mini; meteo.maxi = m.maxi;
-        strcpy(meteo.lever, m.lever); strcpy(meteo.coucher, m.coucher);
-        meteo.t = millis(); meteo.ok = true;
+  if (!telecharger(url, &c, nullptr, true, diag)) return false;
+  diag = D_REPONSE;
+  if (!jsonValeur(c, "current", "temperature_2m", 0, v)) return false;
+  m.temp = lroundf(v.toFloat());
+  if (jsonValeur(c, "current", "wind_speed_10m", 0, v))     m.vent    = lroundf(v.toFloat());
+  if (jsonValeur(c, "current", "wind_direction_10m", 0, v)) m.ventDir = v.toInt();
+  if (jsonValeur(c, "current", "wind_gusts_10m", 0, v))     m.rafale  = lroundf(v.toFloat());
+  String alt;
+  if (jsonValeur(c, "current", "surface_pressure", 0, v) && jsonValeur(c, "", "elevation", 0, alt))
+    m.qnh = calculerQnh(v.toFloat(), alt.toFloat());
+  // Meteo-France ne donne pas de pourcentage : on affiche alors les millimetres
+  if (jsonValeur(c, "hourly", "precipitation_probability", 0, v)) m.pluie = v.toInt();
+  if (jsonValeur(c, "hourly", "precipitation", 0, v)) m.pluieMm = lroundf(v.toFloat() * 10);
+  if (jsonValeur(c, "daily", "temperature_2m_min", 1, v)) m.mini = lroundf(v.toFloat());
+  if (jsonValeur(c, "daily", "temperature_2m_max", 1, v)) m.maxi = lroundf(v.toFloat());
+  diag = D_OK;
+  return true;
+}
+
+// Nombre de jours entre le 01/01/1970 et une date
+long joursDepuis1970(int a, int m, int j) {
+  if (m <= 2) a--;
+  long era = a / 400, yoe = a - era * 400;
+  long doy = (153L * (m + (m > 2 ? -3 : 9)) + 2) / 5 + j - 1;
+  return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+
+// --- Source 2 : MET Norway. La reponse pese environ 40 Ko : elle est lue au fil
+// de l'eau, echeance par echeance, sans jamais etre gardee en entier.
+class LecteurMet : public Stream {
+public:
+  Meteo m;
+  bool trouve = false;
+  explicit LecteurMet(time_t t) : maintenant(t) {
+    struct tm d;
+    time_t dem = t + 86400;
+    localtime_r(&dem, &d);
+    jourDemain = d.tm_yday;
+  }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  size_t write(uint8_t ch) override {
+    static const char MOTIF[] = "{\"time\":\"";
+    if (n < sizeof(b) - 1) b[n++] = (char)ch;
+    k = ((char)ch == MOTIF[k]) ? k + 1 : ((char)ch == MOTIF[0] ? 1 : 0);
+    if (!MOTIF[k]) { traiter(); n = 0; k = 0; debut = true; }
+    return 1;
+  }
+  size_t write(const uint8_t* p, size_t t) override {
+    for (size_t i = 0; i < t; i++) write(p[i]);
+    return t;
+  }
+  void finir() { traiter(); }
+private:
+  time_t maintenant;
+  int jourDemain;
+  char b[1000];
+  size_t n = 0;
+  int k = 0;
+  bool debut = false;
+  float tMin = 999, tMax = -999, altitude = 0;
+  bool nombre(const char* depuis, const char* cle, float& r) {
+    const char* p = depuis ? strstr(depuis, cle) : nullptr;
+    if (!p) return false;
+    r = strtof(p + strlen(cle), nullptr);
+    return true;
+  }
+  void traiter() {                           // b = "2027-01-01T12:00:00Z","data":{...
+    b[n] = 0;
+    int a, mo, j, h;
+    float t, x;
+    if (!debut) {                            // en-tete : "coordinates":[lon,lat,altitude]
+      const char* p = strstr(b, "\"coordinates\":[");
+      for (int i = 0; p && i < 2; i++) { p = strchr(p, ','); if (p) p++; }
+      if (p) altitude = strtof(p, nullptr);
+    }
+    if (!debut || sscanf(b, "%d-%d-%dT%d", &a, &mo, &j, &h) != 4) return;
+    if (!nombre(b, "\"air_temperature\":", t)) return;
+    time_t quand = (time_t)joursDepuis1970(a, mo, j) * 86400 + h * 3600;
+    if (!trouve || quand <= maintenant) {    // echeance la plus proche d'aujourd'hui
+      trouve = true;
+      m.temp = lroundf(t);
+      if (nombre(b, "\"wind_speed\":", x)) m.vent = lroundf(x * 3.6f);      // m/s -> km/h
+      if (nombre(b, "\"wind_from_direction\":", x)) m.ventDir = lroundf(x);
+      if (nombre(b, "\"air_pressure_at_sea_level\":", x)) {   // mer -> sol -> QNH
+        float g = 0.0065f * altitude;
+        m.qnh = calculerQnh(x * powf(1 - g / (t + g + 273.15f), 5.257f), altitude);
       }
-      xSemaphoreGive(verrou);
-      Serial.printf("[Meteo] %d C, pluie %d %%, demain %d/%d C\n", m.temp, m.pluie, m.mini, m.maxi);
+      if (nombre(strstr(b, "\"next_1_hours\""), "\"precipitation_amount\":", x)) m.pluieMm = lroundf(x * 10);
     }
-    tout &= ok;
-  }
-  if (infos & 0x20) {
-    bool ok = telecharger("https://air-quality-api.open-meteo.com/v1/air-quality?" + pos +
-                          "&current=european_aqi", c) && jsonValeur(c, "current", "european_aqi", 0, v);
-    if (ok) {
-      xSemaphoreTake(verrou, portMAX_DELAY);
-      if (lat == pLat && lon == pLon) { meteo.air = v.toInt(); meteo.tAir = millis(); meteo.airOk = true; }
-      xSemaphoreGive(verrou);
+    struct tm d;
+    localtime_r(&quand, &d);
+    if (d.tm_yday == jourDemain) {
+      tMin = min(tMin, t); tMax = max(tMax, t);
+      m.mini = lroundf(tMin); m.maxi = lroundf(tMax);
     }
-    tout &= ok;
   }
-  return tout;
+};
+
+bool lireMetNorway(double lat, double lon, Meteo& m, int& diag) {
+  time_t t = time(nullptr);
+  if (t < 1700000000) { diag = D_ATTENTE; return false; }   // heure pas encore recue
+  char url[120];
+  snprintf(url, sizeof(url), "api.met.no/weatherapi/locationforecast/2.0/compact?lat=%.4f&lon=%.4f", lat, lon);
+  std::unique_ptr<LecteurMet> l(new LecteurMet(t));
+  if (!telecharger(url, nullptr, l.get(), false, diag)) return false;
+  l->finir();
+  diag = l->trouve ? D_OK : D_REPONSE;
+  m = l->m;
+  return l->trouve;
+}
+
+// Met a jour la meteo avec la source choisie. Apres deux echecs de suite, une
+// source de secours prend le relais jusqu'au retour de la premiere.
+bool majMeteo(double lat, double lon, int source) {
+  static int echecs = 0;
+  Meteo m;
+  int diag = D_ATTENTE, src = source;
+  bool ok = source == 2 ? lireMetNorway(lat, lon, m, diag) : lireOpenMeteo(lat, lon, source == 1, m, diag);
+  echecs = ok ? 0 : echecs + 1;
+  if (!ok && echecs >= 2) {
+    int diag2;
+    src = source == 2 ? 0 : 2;
+    m = Meteo();
+    ok = src == 2 ? lireMetNorway(lat, lon, m, diag2) : lireOpenMeteo(lat, lon, false, m, diag2);
+    if (ok) diag = D_OK;
+  }
+  diagMeteo = diag;
+  if (!ok) return false;
+  srcMeteo = src;
+  xSemaphoreTake(verrou, portMAX_DELAY);
+  if (lat == pLat && lon == pLon) {          // commune inchangee entre-temps
+    meteo.temp = m.temp; meteo.pluie = m.pluie; meteo.pluieMm = m.pluieMm;
+    meteo.mini = m.mini; meteo.maxi = m.maxi;
+    meteo.vent = m.vent; meteo.ventDir = m.ventDir; meteo.rafale = m.rafale;
+    meteo.qnh = m.qnh;
+    meteo.t = millis(); meteo.ok = true;
+  }
+  xSemaphoreGive(verrou);
+  Serial.printf("[Meteo] source %d : %d C, pluie %d %% / %d dixiemes de mm, demain %d/%d C, vent %d deg %d km/h, QNH %d\n",
+                src, m.temp, m.pluie, m.pluieMm, m.mini, m.maxi, m.ventDir, m.vent, m.qnh);
+  return true;
+}
+
+// Qualite de l'air : indice europeen (Open-Meteo, donnees Copernicus)
+bool majAir(double lat, double lon) {
+  char url[150];
+  snprintf(url, sizeof(url), "air-quality-api.open-meteo.com/v1/air-quality?latitude=%.4f&longitude=%.4f"
+           "&timezone=auto&current=european_aqi", lat, lon);
+  String c, v;
+  int diag;
+  bool ok = telecharger(url, &c, nullptr, true, diag);
+  if (ok && !jsonValeur(c, "current", "european_aqi", 0, v)) { ok = false; diag = D_REPONSE; }
+  diagAir = diag;
+  if (!ok) return false;
+  xSemaphoreTake(verrou, portMAX_DELAY);
+  if (lat == pLat && lon == pLon) { meteo.air = v.toInt(); meteo.tAir = millis(); meteo.airOk = true; }
+  xSemaphoreGive(verrou);
+  return true;
 }
 
 // Couleur EDF Tempo de demain (option de contrat EDF : bleu, blanc, rouge).
 bool majTempo() {
   String c, v;
-  if (!telecharger("https://www.calendrier-tempo.fr/api/tomorrow", c)) return false;
+  int diag;
+  if (!telecharger("www.calendrier-tempo.fr/api/tomorrow", &c, nullptr, false, diag)) return false;
   const char* coul = "";
   if (jsonValeur(c, "", "couleur", 0, v)) {
     if (v == "BLEU") coul = "Bleu"; else if (v == "BLANC") coul = "Blanc"; else if (v == "ROUGE") coul = "Rouge";
@@ -495,7 +711,7 @@ void tacheReseau(void*) {
   WiFi.onEvent(surEvenementWifi, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   // Ne PAS appeler WiFi.setSleep(false) : interdit quand le Bluetooth est actif.
   char ssid[33], pass[65];
-  uint32_t tEssai = 0, attente = 0, tMeteo = 0, attMeteo = 0, tTempo = 0, attTempo = 0;
+  uint32_t tEssai = 0, attente = 0, tMeteo = 0, attMeteo = 0, tAir = 0, attAir = 0, tTempo = 0, attTempo = 0;
   for (;;) {
     OrdreNet o;
     if (xQueueReceive(fileNet, &o, pdMS_TO_TICKS(500)) == pdTRUE) {
@@ -507,7 +723,8 @@ void tacheReseau(void*) {
         if (connecter(o.ssid, o.pass)) {
           enregistrerWifi(o.ssid, o.pass);
           wEssai = 2; wEtat = NET_OK;
-          demandeNtp = true; attMeteo = attTempo = 0;
+          demandeClin = true;
+          demandeNtp = true; attMeteo = attAir = attTempo = 0;
         } else {
           wEssai = 3; wEtat = NET_ECHEC;       // l'ancien WiFi est conserve
           attente = 0;
@@ -517,15 +734,17 @@ void tacheReseau(void*) {
         WiFi.disconnect();
         wEtat = NET_AUCUN; wEssai = 0;
       } else if (o.op == O_METEO) {
-        attMeteo = attTempo = 0;
+        attMeteo = attAir = attTempo = 0;
       }
     }
 
     xSemaphoreTake(verrou, portMAX_DELAY);
     strcpy(ssid, wSsid); strcpy(pass, wPass);
     double lat = pLat, lon = pLon;
-    int infos = pInfos;
+    int infos = pInfos, source = pSource;
     xSemaphoreGive(verrou);
+    if (lat > 90) diagMeteo = diagAir = D_COMMUNE;
+    else if (diagMeteo == D_COMMUNE) diagMeteo = diagAir = D_ATTENTE;
     if (!ssid[0]) { wEtat = NET_AUCUN; continue; }
 
     if (WiFi.status() != WL_CONNECTED) {
@@ -533,7 +752,7 @@ void tacheReseau(void*) {
         wEtat = NET_CONNEXION;
         if (connecter(ssid, pass)) {
           wEtat = NET_OK; attente = 0;
-          demandeNtp = true; attMeteo = attTempo = 0;
+          demandeNtp = true; attMeteo = attAir = attTempo = 0;
         } else {
           wEtat = NET_ECHEC;
           attente = attente ? min(attente * 2, (uint32_t)120000) : 10000;
@@ -545,10 +764,17 @@ void tacheReseau(void*) {
     wEtat = NET_OK;
     if (demandeNtp) { demandeNtp = false; configTzTime(FUSEAU, NTP1, NTP2); }
 
-    if (lat <= 90 && (infos & 0x3E) && millis() - tMeteo >= attMeteo) {
-      bool ok = majMeteo(lat, lon, infos);
+    // 0x18E = temperature, pluie, demain, vent, QNH
+    if (lat <= 90 && (infos & 0x18E) && millis() - tMeteo >= attMeteo) {
+      bool ok = majMeteo(lat, lon, source);
       tMeteo = millis();
-      attMeteo = ok ? 900000UL : 180000UL;   // 15 min, ou 3 min apres un echec
+      attMeteo = ok ? (srcMeteo == 2 ? 1800000UL : 900000UL)   // 30 min (MET), 15 min (autres)
+                    : (diagMeteo == D_ATTENTE ? 10000UL : 60000UL);   // 1 min apres un echec
+    }
+    if (lat <= 90 && (infos & 0x20) && millis() - tAir >= attAir) {
+      bool ok = majAir(lat, lon);
+      tAir = millis();
+      attAir = ok ? 1800000UL : 180000UL;    // 30 min, ou 3 min apres un echec
     }
     if ((infos & 0x40) && millis() - tTempo >= attTempo) {
       bool ok = majTempo();
@@ -581,16 +807,22 @@ String etatEnTexte() {
   xSemaphoreTake(verrou, portMAX_DELAY);
   strcpy(ssid, wSsid); strcpy(err, wErreur);
   if (meteo.ok) age = (millis() - meteo.t) / 60000;
+  Meteo m = meteo;
   xSemaphoreGive(verrou);
   bool co = WiFi.status() == WL_CONNECTED;
   char b[LG_MSG];
   snprintf(b, sizeof(b),
            "v=%d\nwifi=%d\nssid=%s\nip=%s\nrssi=%d\nerr=%s\nessai=%d\nscan=%d\n"
-           "cfg=%d\ncfgseq=%d\nntp=%d\nup=%lu\nram=%lu\nmeteo=%ld\n",
+           "cfg=%d\ncfgseq=%d\nntp=%d\nup=%lu\nram=%lu\nbloc=%lu\nmeteo=%ld\n"
+           "md=%d\nmc=%d\nms=%d\nad=%d\nmes=%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
            VERSION_PROG, (int)wEtat, ssid, co ? WiFi.localIP().toString().c_str() : "",
            co ? (int)WiFi.RSSI() : 0, err, (int)wEssai, (int)nScan, (int)cfgRes, (int)cfgSeq,
            time(nullptr) > 1700000000 ? 1 : 0, (unsigned long)(esp_timer_get_time() / 1000000),
-           (unsigned long)ESP.getFreeHeap(), age);
+           (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxAllocHeap(), age,
+           (int)diagMeteo, (int)codeMeteo, (int)srcMeteo, (int)diagAir,
+           m.ok ? m.temp : RIEN, m.ok ? m.pluie : RIEN, m.ok ? m.pluieMm : RIEN, m.ok ? m.mini : RIEN,
+           m.ok ? m.maxi : RIEN, m.ok ? m.ventDir : RIEN, m.ok ? m.vent : RIEN, m.ok ? m.rafale : RIEN,
+           m.airOk ? m.air : RIEN, m.ok ? m.qnh : RIEN);
   return String(b);
 }
 
@@ -699,6 +931,7 @@ void gererBluetooth() {
       partagerReglages();
       envoyerNet(O_METEO);
       cfgRes = 1;
+      demandeClin = true;                    // retour visuel sur les LED
       Serial.println("[Cfg] Reglages enregistres");
     } else {
       cfgRes = 2;
@@ -732,7 +965,7 @@ void gererBluetooth() {
 // ============================================================================
 Etat     etat = INTRO;
 uint32_t tEtat = 0;
-int      derniereSec = -1, infoCour = -1;
+int      derniereSec = -1;
 char     bufTexte[24], bufDefil[96];         // MD_Parola garde un pointeur dessus
 
 // Texte immobile et centre : 32 colonnes au maximum, sinon il est coupe.
@@ -763,6 +996,34 @@ const char* texteAir(int a) {                // indice europeen
   return "extr\xEAmement mauvais";
 }
 
+// Lever et coucher du soleil, calcules sur place : aucun besoin d'Internet.
+// Precision : environ une minute. false si le soleil ne se leve ou ne se couche pas.
+bool calculerSoleil(const struct tm& t, double lat, double lon, char* lever, char* coucher) {
+  const double R = M_PI / 180;
+  long j70 = joursDepuis1970(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+  double n = (double)(j70 - 10957) - lon / 360;          // jours depuis le 01/01/2000 midi
+  double M = fmod(357.5291 + 0.98560028 * n, 360) * R;   // anomalie moyenne
+  double L = M + (1.9148 * sin(M) + 0.02 * sin(2 * M) + 0.0003 * sin(3 * M) + 282.9372) * R;
+  double midi = n + 0.0053 * sin(M) - 0.0069 * sin(2 * L);
+  double d = asin(sin(L) * sin(23.4397 * R));            // declinaison
+  double c = (sin(-0.833 * R) - sin(lat * R) * sin(d)) / (cos(lat * R) * cos(d));
+  if (c < -1 || c > 1) return false;
+  double demi = acos(c) / (2 * M_PI);
+  for (int i = 0; i < 2; i++) {
+    time_t x = (time_t)((midi + (i ? demi : -demi) + 10957.5) * 86400 + 30);
+    struct tm h;
+    localtime_r(&x, &h);
+    strftime(i ? coucher : lever, 6, "%H:%M", &h);
+  }
+  return true;
+}
+
+// Direction d'ou vient le vent, en huit secteurs (O = ouest)
+const char* texteVent(int degres) {
+  static const char* const ROSE[] = {"N", "NE", "E", "SE", "S", "SO", "O", "NO"};
+  return ROSE[((degres % 360 + 360 + 22) / 45) % 8];
+}
+
 // Prepare le texte de l'information i ; false si desactivee ou indisponible
 bool texteInfo(int i, const struct tm& t, char* b, size_t n) {
   if (!(regl.infos & (1 << i))) return false;
@@ -777,10 +1038,36 @@ bool texteInfo(int i, const struct tm& t, char* b, size_t n) {
   bool frais = m.ok && millis() - m.t < PERIME;
   switch (i) {
     case 1: if (frais) snprintf(b, n, "Ext. %d\xB0" "C", m.temp); return frais;
-    case 2: frais = frais && m.pluie >= 0; if (frais) snprintf(b, n, "Pluie %d%%", m.pluie); return frais;
-    case 3: if (frais) snprintf(b, n, "Demain %d/%d\xB0" "C", m.mini, m.maxi); return frais;
-    case 4: frais = frais && m.lever[0] && m.coucher[0];
-            if (frais) snprintf(b, n, "Soleil %s - %s", m.lever, m.coucher); return frais;
+    case 2:
+      if (frais && m.pluie != RIEN) { snprintf(b, n, "Pluie %d%%", m.pluie); return true; }
+      if (!frais || m.pluieMm == RIEN) return false;
+      if (m.pluieMm == 0) snprintf(b, n, "Pluie 0 mm");
+      else snprintf(b, n, "Pluie %d,%d mm", m.pluieMm / 10, m.pluieMm % 10);
+      return true;
+    case 3:
+      frais = frais && m.mini != RIEN && m.maxi != RIEN;
+      if (frais) snprintf(b, n, "Demain %d/%d\xB0" "C", m.mini, m.maxi);
+      return frais;
+    case 4: {
+      char l[6], c[6];
+      if (regl.lat > 90 || !calculerSoleil(t, regl.lat, regl.lon, l, c)) return false;
+      snprintf(b, n, "Soleil %s - %s", l, c);
+      return true;
+    }
+    case 8:
+      frais = frais && m.qnh != RIEN;
+      if (frais) snprintf(b, n, "QNH %d hPa", m.qnh);
+      return frais;
+    case 7: {
+      if (!frais || m.vent == RIEN || m.ventDir == RIEN) return false;
+      float k = regl.noeuds ? 1 / 1.852f : 1;
+      int f = lroundf(m.vent * k);
+      char raf[16] = "";
+      if (regl.rafales && m.rafale != RIEN) snprintf(raf, sizeof(raf), " raf. %d", (int)lroundf(m.rafale * k));
+      if (f == 0) snprintf(b, n, "Vent nul");
+      else snprintf(b, n, "Vent %s %d%s %s", texteVent(m.ventDir), f, raf, regl.noeuds ? "kt" : "km/h");
+      return true;
+    }
     case 5: frais = m.airOk && millis() - m.tAir < PERIME;
             if (frais) snprintf(b, n, "Air %s", texteAir(m.air)); return frais;
     case 6: frais = m.tempoOk && millis() - m.tTempo < PERIME;
@@ -792,14 +1079,54 @@ bool texteInfo(int i, const struct tm& t, char* b, size_t n) {
 // Change l'etat de l'affichage et remet son chronometre a zero.
 void allerA(Etat e) { etat = e; tEtat = millis(); derniereSec = -1; }
 
-// Lance l'information suivante, ou revient a l'heure s'il n'y en a plus
-void infoSuivante(const struct tm& t) {
-  char b[96];
-  while (++infoCour < 7) {
-    if (texteInfo(infoCour, t, b, sizeof(b))) { defiler(b); allerA(INFO); return; }
+// Choisit UNE information a montrer : parmi celles dont le delai est ecoule, la
+// plus ancienne. false si aucune n'est due : l'heure reste alors affichee.
+bool lancerInfo(const struct tm& t) {
+  static uint32_t tVue[NB_INFOS];
+  static bool vue[NB_INFOS];
+  uint32_t m = millis(), ageMax = 0;
+  int choix = -1;
+  char b[96], texte[96];
+  for (int i = 0; i < NB_INFOS; i++) {
+    uint32_t age = vue[i] ? m - tVue[i] : UINT32_MAX - i;
+    if (vue[i] && age < (uint32_t)regl.freq[i] * 60000UL) continue;
+    if (age <= ageMax || !texteInfo(i, t, b, sizeof(b))) continue;
+    ageMax = age; choix = i;
+    strcpy(texte, b);
   }
-  infoCour = -1;
-  allerA(HEURE);
+  if (choix < 0) return false;
+  vue[choix] = true; tVue[choix] = m;
+  defiler(texte);
+  allerA(INFO);
+  return true;
+}
+
+// Confirmation visuelle d'un enregistrement : la premiere colonne de LED, tout a
+// gauche, clignote deux fois. Un defilement en cours laisse d'abord place a l'heure.
+#define CLIN_COLONNE (NB_MATRICES * 8 - 1)   // 0 = tout a droite
+#define CLIN_MS 250
+void gererClignotement() {
+  static uint32_t t0;
+  static uint8_t avant;
+  MD_MAX72XX* g = P.getGraphicObject();
+  if (demandeClin && etat != INTRO && etat != CODE) {
+    demandeClin = false;
+    if (etat == INFO || (etat == ATTENTE && derniereSec == 1)) {
+      P.displayClear();
+      allerA(etat == INFO ? HEURE : ATTENTE);
+    }
+    clinPas = 0; t0 = millis();
+    return;                                  // l'affichage est redessine au tour suivant
+  }
+  if (clinPas < 0) return;
+  int pas = (millis() - t0) / CLIN_MS;       // 0 allume, 1 eteint, 2 allume, 3 fin
+  if (pas == 0 || pas == 2) {
+    uint8_t c = g->getColumn(CLIN_COLONNE);
+    if (c != 0xFF) { avant = c; g->setColumn(CLIN_COLONNE, 0xFF); }
+  } else if (pas != clinPas) {
+    g->setColumn(CLIN_COLONNE, avant);
+  }
+  clinPas = pas >= 3 ? -1 : pas;
 }
 
 // Coeur de l'affichage, appele a chaque tour de loop() ; ne bloque jamais.
@@ -819,7 +1146,7 @@ void gererAffichage(bool heureOk, const struct tm& t) {
 
   switch (etat) {
     case CODE:
-      if (code < 0) { codeVu = -1; infoCour = -1; allerA(heureOk ? HEURE : ATTENTE); }
+      if (code < 0) { codeVu = -1; allerA(heureOk ? HEURE : ATTENTE); }
       break;
 
     case INTRO:
@@ -863,11 +1190,11 @@ void gererAffichage(bool heureOk, const struct tm& t) {
         P.setTextAlignment(PA_CENTER);
         P.print(bufTexte);
       }
-      if (depuis >= (uint32_t)regl.duree * 1000) { infoCour = -1; infoSuivante(t); }
+      if (depuis >= (uint32_t)regl.duree * 1000) lancerInfo(t);
       break;
 
     case INFO:
-      if (P.displayAnimate()) infoSuivante(t);   // chaque texte defile en entier
+      if (P.displayAnimate()) allerA(HEURE);   // texte defile en entier, retour a l'heure
       break;
   }
 }
@@ -891,7 +1218,7 @@ void gererOta() {
     ArduinoOTA.setPassword(mdp);
     ArduinoOTA.onStart([]() { appliquerLum(2, 100, 5); afficherFixe("MAJ..."); });
     ArduinoOTA.onEnd([]() { afficherFixe("OK !"); });
-    ArduinoOTA.onError([](ota_error_t) { infoCour = -1; allerA(HEURE); });
+    ArduinoOTA.onError([](ota_error_t) { allerA(HEURE); });
     ArduinoOTA.begin();
     actif = true;
     Serial.println("[OTA] Mise a jour WiFi active");
@@ -958,6 +1285,7 @@ void loop() {
   gererBluetooth();
   gererLuminosite(heureOk, t);
   gererAffichage(heureOk, t);
+  gererClignotement();
   gererOta();
   delay(2);
 }
