@@ -2,7 +2,7 @@
 //  ESP32-C3 - HORLOGE NTP / DATE / METEO - reglages par Bluetooth (BLE)
 //  Afficheur 4 matrices MAX7219 FC16 (32 x 8)
 //
-//  Version 23 - 01/01/2027
+//  Version 24 - 01/01/2027
 //
 //  Cablage : CLK=GPIO4  DIN=GPIO6  CS=GPIO7  VCC=5V  GND=GND
 //
@@ -55,7 +55,7 @@
 #include <memory>
 #include "test_sba_Fonts_Data.h"
 
-#define VERSION_PROG 23
+#define VERSION_PROG 24
 
 // --- Afficheur --------------------------------------------------------------
 #define PIN_CLK 4
@@ -87,6 +87,7 @@ struct Reglages {
   int vitesse = 40;                          // ms par colonne de defilement
   int infos = 0x187;                         // bit0 date, 1 temp, 2 pluie, 3 demain,
                                              // 4 soleil, 5 air, 6 Tempo, 7 vent, 8 QNH
+  char ordre[NB_INFOS + 1] = "012783456";    // ordre de passage ; 0 = date, toujours en tete
   int favoris = 0x002;                       // memes bits : passent une fois sur deux
   int court = 1;                             // 1 = texte court et fixe, 0 = nom + defilement
   int nuitSeule = 1;                         // 1 = la nuit, l'heure seule
@@ -131,6 +132,7 @@ std::atomic<bool> demandeNtp{false};
 enum { D_ATTENTE, D_OK, D_COMMUNE, D_MEMOIRE, D_SERVEUR, D_REPONSE };
 std::atomic<int> diagMeteo{D_ATTENTE}, diagAir{D_ATTENTE};
 std::atomic<int> codeMeteo{0}, srcMeteo{-1};   // dernier code, source qui a repondu
+bool debutTour = true;                         // le prochain passage commence par la date
 std::atomic<bool> demandeClin{false};          // clignotement de confirmation
 
 // --- Etats de l'affichage (declares ici : l'IDE Arduino l'exige) -------------
@@ -235,9 +237,9 @@ String reglagesEnTexte(bool secret) {
   char b[LG_MSG];
   snprintf(b, sizeof(b),
            "aube=%d\njour=%d\nnuit=%d\niaube=%d\nijour=%d\ngnuit=%d\nper=%d\n"
-           "duree=%d\nvit=%d\ninfos=%d\nfav=%d\ncourt=%d\nseule=%d\nsrc=%d\nkt=%d\nraf=%d\nlat=%.4f\nlon=%.4f\nville=%s\nota=%s\n",
+           "duree=%d\nvit=%d\ninfos=%d\nordre=%s\nfav=%d\ncourt=%d\nseule=%d\nsrc=%d\nkt=%d\nraf=%d\nlat=%.4f\nlon=%.4f\nville=%s\nota=%s\n",
            regl.aube, regl.jour, regl.nuit, regl.iAube, regl.iJour, regl.gNuit, regl.periode,
-           regl.duree, regl.vitesse, regl.infos, regl.favoris, regl.court, regl.nuitSeule,
+           regl.duree, regl.vitesse, regl.infos, regl.ordre, regl.favoris, regl.court, regl.nuitSeule,
            regl.source, regl.noeuds, regl.rafales, regl.lat, regl.lon, regl.ville,
            secret ? regl.ota : (regl.ota[0] ? "*" : ""));
   return String(b);
@@ -267,6 +269,19 @@ bool lireTexte(const char* v, char* r, size_t taille) {
   return true;
 }
 
+// Ordre de passage : chaque numero d'information une seule fois, la date (0) en tete.
+bool lireOrdre(const char* v, char* r) {
+  if (strlen(v) != NB_INFOS || v[0] != '0') return false;
+  int vus = 0;
+  for (const char* c = v; *c; c++) {
+    if (*c < '0' || *c >= '0' + NB_INFOS) return false;
+    vus |= 1 << (*c - '0');
+  }
+  if (vus != (1 << NB_INFOS) - 1) return false;
+  strcpy(r, v);
+  return true;
+}
+
 // Tout ou rien : une seule valeur incorrecte et rien n'est modifie.
 bool appliquerTexte(const char* txt, Reglages& cible) {
   Reglages r = cible;
@@ -288,6 +303,7 @@ bool appliquerTexte(const char* txt, Reglages& cible) {
     else if (!strcmp(l, "duree")) ok = lireEntier(v, 3, 600, r.duree);
     else if (!strcmp(l, "vit"))   ok = lireEntier(v, 20, 100, r.vitesse);
     else if (!strcmp(l, "infos")) ok = lireEntier(v, 0, 511, r.infos);
+    else if (!strcmp(l, "ordre")) ok = lireOrdre(v, r.ordre);
     else if (!strcmp(l, "fav"))   ok = lireEntier(v, 0, 511, r.favoris);
     else if (!strcmp(l, "court")) ok = lireEntier(v, 0, 1, r.court);
     else if (!strcmp(l, "seule")) ok = lireEntier(v, 0, 1, r.nuitSeule);
@@ -443,7 +459,7 @@ int lancerRequete(NetworkClient& client, const String& url, String* corps, Strea
   HTTPClient http;
   http.setConnectTimeout(8000);
   http.setTimeout(8000);
-  http.setUserAgent("HorlogeLED/23 https://github.com/laboseb/horloge");   // exige par MET Norway
+  http.setUserAgent("HorlogeLED/24 https://github.com/laboseb/horloge");   // exige par MET Norway
   if (!http.begin(client, url)) return -100;
   int code = http.GET();
   if (code == HTTP_CODE_OK) {
@@ -919,6 +935,7 @@ void gererBluetooth() {
       partagerReglages();
       envoyerNet(O_METEO);
       cfgRes = 1;
+      debutTour = true;
       demandeClin = true;                    // retour visuel sur les LED
       Serial.println("[Cfg] Reglages enregistres");
     } else {
@@ -1096,15 +1113,14 @@ bool texteCourt(int i, char* b, size_t n) {
 // Change l'etat de l'affichage et remet son chronometre a zero.
 void allerA(Etat e) { etat = e; tEtat = millis(); derniereSec = -1; }
 
-// Montre l'information suivante du carrousel. Avec des favorites, une place sur deux
-// leur est reservee ; dans chaque groupe passe celle qui attend depuis le plus
-// longtemps. false si aucune information n'est disponible : l'heure reste affichee.
+// Montre l'information suivante du carrousel, dans l'ordre choisi par l'utilisateur
+// (regl.ordre, la date en tete). Avec des favorites, une place sur deux leur est
+// reservee ; chaque groupe garde son ordre. false si aucune n'est disponible.
 #define INFO_FIXE_MS 2000                    // duree d'un texte court
 bool infoFixe = false;                       // information en cours : fixe ou defilante
 bool lancerInfo(const struct tm& t) {
-  static const uint8_t ORDRE[NB_INFOS] = {0, 1, 2, 7, 8, 3, 4, 5, 6};   // comme dans la page
-  static uint32_t passage[NB_INFOS];         // numero du dernier passage, 0 = jamais
-  static uint32_t tour = 0;
+  static int rang[2] = {-1, -1};             // dernier rang montre : autres, favorites
+  static bool tourFav = false;
   char b[96];
   int dispo = 0, nFav = 0, nAutres = 0;
   for (int i = 0; i < NB_INFOS; i++) {
@@ -1113,13 +1129,23 @@ bool lancerInfo(const struct tm& t) {
     if (regl.favoris & (1 << i)) nFav++; else nAutres++;
   }
   if (!dispo) return false;
-  if (nFav > 0 && nFav < nAutres)            // sinon les favorites ne gagneraient rien
-    dispo &= (tour % 2 == 0) ? regl.favoris : ~regl.favoris;
+  if (debutTour) {                           // demarrage ou nouveaux reglages
+    debutTour = false;
+    rang[0] = rang[1] = -1;
+    tourFav = regl.favoris & 1;              // la date passe la premiere
+  }
+  int groupe = 0;
+  if (nFav > 0 && nFav < nAutres) {          // sinon les favorites ne gagneraient rien
+    groupe = tourFav ? 1 : 0;
+    dispo &= tourFav ? regl.favoris : ~regl.favoris;
+    tourFav = !tourFav;
+  }
   int choix = -1;
-  for (int i : ORDRE)
-    if ((dispo & (1 << i)) && (choix < 0 || passage[i] < passage[choix])) choix = i;
-  if (!texteInfo(choix, t, b, sizeof(b))) return false;   // perimee a l'instant
-  passage[choix] = ++tour;
+  for (int k = 1; k <= NB_INFOS && choix < 0; k++) {   // suivante disponible, en boucle
+    int p = (rang[groupe] + k) % NB_INFOS;
+    if (dispo & (1 << (regl.ordre[p] - '0'))) { choix = regl.ordre[p] - '0'; rang[groupe] = p; }
+  }
+  if (choix < 0 || !texteInfo(choix, t, b, sizeof(b))) return false;   // perimee a l'instant
   char c[24];
   infoFixe = regl.court && texteCourt(choix, c, sizeof(c));
   if (infoFixe) afficherFixe(c); else defiler(b);
