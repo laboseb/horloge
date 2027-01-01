@@ -13,7 +13,11 @@ Guide complet : [docs/Guide_Horloge_LED_ESP32-C3_Bluetooth.pdf](docs/Guide_Horlo
 
 Aucun identifiant n'est contenu dans ce dépôt : le WiFi est saisi depuis le téléphone et conservé dans l'horloge.
 
-## Version 23
+## Version 24
+
+- Ordre de passage au choix : l'heure, puis la date, puis les autres informations comme vous voulez.
+
+Reprises de la version 23 :
 
 - Vent (km/h ou nœuds, rafales en option) et pression QNH (valeur de modèle, à ne pas utiliser pour voler).
 - Alternance réglable en secondes, avec deux informations favorites au maximum.
@@ -21,6 +25,6 @@ Aucun identifiant n'est contenu dans ce dépôt : le WiFi est saisi depuis le t�
 - Source météo au choix (Météo-France, Open-Meteo, MET Norway), avec secours automatique.
 - Double clignotement de la première colonne à chaque enregistrement, et cause affichée si la météo manque.
 
-Depuis la version 22 : téléverser la 23 par-dessus, les réglages sont conservés.
+Depuis la version 22 ou 23 : téléverser la 24 par-dessus, les réglages sont conservés.
 
 Données météo : [Open-Meteo](https://open-meteo.com/) (CC BY 4.0), dont les modèles de Météo-France, et [MET Norway](https://www.met.no/) (CC BY 4.0). Couleurs Tempo : [calendrier-tempo.fr](https://www.calendrier-tempo.fr/) (CC BY 4.0).
