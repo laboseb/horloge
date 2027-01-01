@@ -35,7 +35,7 @@
 //    Texte d'accueil      : setup(), defiler("LaboSeb Sync. WIFI")
 //    Reglages d'usine     : struct Reglages
 //    Fuseau, serveurs NTP : FUSEAU, NTP1, NTP2
-//    Textes des infos     : texteInfo()
+//    Textes des infos     : texteInfo() (complet) et texteCourt() (fixe)
 //    Dessin des chiffres  : test_sba_Fonts_Data.h (1 octet par colonne, bit 0 = haut)
 //
 //  MISE A JOUR PAR WIFI (OTA) : voir gererOta(), et le chapitre 6 du guide PDF.
@@ -83,12 +83,13 @@ struct Reglages {
   int iAube = 1, iJour = 2;                  // intensites MAX7219 0..15
   int gNuit = 25;                            // nuit : 0=eteint, 10..100 = % du niveau 0
   int periode = 5;                           // decoupage : 5 ms (200 Hz) ou 10 ms (100 Hz)
-  int duree = 30;                            // secondes d'heure fixe
+  int duree = 8;                             // secondes d'heure entre deux infos
   int vitesse = 40;                          // ms par colonne de defilement
   int infos = 0x187;                         // bit0 date, 1 temp, 2 pluie, 3 demain,
                                              // 4 soleil, 5 air, 6 Tempo, 7 vent, 8 QNH
-  int freq[NB_INFOS] = {5, 2, 5, 15, 30, 30, 30, 5, 15};  // minutes entre deux passages,
-                                             // meme ordre ; 0 = le plus souvent possible
+  int favoris = 0x002;                       // memes bits : passent une fois sur deux
+  int court = 1;                             // 1 = texte court et fixe, 0 = nom + defilement
+  int nuitSeule = 1;                         // 1 = la nuit, l'heure seule
   int source = 1;                            // 0 Open-Meteo auto, 1 Meteo-France, 2 MET Norway
   int noeuds = 0;                            // vent : 0 = km/h, 1 = noeuds (kt)
   int rafales = 0;                           // 1 = ajouter les rafales
@@ -231,16 +232,13 @@ void gererLuminosite(bool heureOk, const struct tm& t) {
 // Ecrit tous les reglages en texte. secret = true pour l'enregistrement en flash ;
 // false pour le telephone (le mot de passe de mise a jour devient "*").
 String reglagesEnTexte(bool secret) {
-  char b[LG_MSG], f[40] = "";
-  for (int i = 0; i < NB_INFOS; i++) {
-    size_t n = strlen(f);
-    snprintf(f + n, sizeof(f) - n, i ? ",%d" : "%d", regl.freq[i]);
-  }
+  char b[LG_MSG];
   snprintf(b, sizeof(b),
            "aube=%d\njour=%d\nnuit=%d\niaube=%d\nijour=%d\ngnuit=%d\nper=%d\n"
-           "duree=%d\nvit=%d\ninfos=%d\nfreq=%s\nsrc=%d\nkt=%d\nraf=%d\nlat=%.4f\nlon=%.4f\nville=%s\nota=%s\n",
+           "duree=%d\nvit=%d\ninfos=%d\nfav=%d\ncourt=%d\nseule=%d\nsrc=%d\nkt=%d\nraf=%d\nlat=%.4f\nlon=%.4f\nville=%s\nota=%s\n",
            regl.aube, regl.jour, regl.nuit, regl.iAube, regl.iJour, regl.gNuit, regl.periode,
-           regl.duree, regl.vitesse, regl.infos, f, regl.source, regl.noeuds, regl.rafales, regl.lat, regl.lon, regl.ville,
+           regl.duree, regl.vitesse, regl.infos, regl.favoris, regl.court, regl.nuitSeule,
+           regl.source, regl.noeuds, regl.rafales, regl.lat, regl.lon, regl.ville,
            secret ? regl.ota : (regl.ota[0] ? "*" : ""));
   return String(b);
 }
@@ -269,18 +267,6 @@ bool lireTexte(const char* v, char* r, size_t taille) {
   return true;
 }
 
-// Liste "5,2,5,..." : une frequence de 0 a 60 minutes par information
-bool lireFrequences(const char* v, int* r) {
-  for (int i = 0; i < NB_INFOS; i++) {
-    char* fin;
-    long x = strtol(v, &fin, 10);
-    if (fin == v || x < 0 || x > 60 || *fin != (i < NB_INFOS - 1 ? ',' : 0)) return false;
-    r[i] = (int)x;
-    v = fin + 1;
-  }
-  return true;
-}
-
 // Tout ou rien : une seule valeur incorrecte et rien n'est modifie.
 bool appliquerTexte(const char* txt, Reglages& cible) {
   Reglages r = cible;
@@ -299,10 +285,12 @@ bool appliquerTexte(const char* txt, Reglages& cible) {
     else if (!strcmp(l, "ijour")) ok = lireEntier(v, 0, 15, r.iJour);
     else if (!strcmp(l, "gnuit")) ok = lireEntier(v, 0, 100, r.gNuit) && (r.gNuit == 0 || r.gNuit >= 10);
     else if (!strcmp(l, "per"))   ok = lireEntier(v, 5, 10, r.periode) && (r.periode == 5 || r.periode == 10);
-    else if (!strcmp(l, "duree")) ok = lireEntier(v, 5, 600, r.duree);
+    else if (!strcmp(l, "duree")) ok = lireEntier(v, 3, 600, r.duree);
     else if (!strcmp(l, "vit"))   ok = lireEntier(v, 20, 100, r.vitesse);
     else if (!strcmp(l, "infos")) ok = lireEntier(v, 0, 511, r.infos);
-    else if (!strcmp(l, "freq"))  ok = lireFrequences(v, r.freq);
+    else if (!strcmp(l, "fav"))   ok = lireEntier(v, 0, 511, r.favoris);
+    else if (!strcmp(l, "court")) ok = lireEntier(v, 0, 1, r.court);
+    else if (!strcmp(l, "seule")) ok = lireEntier(v, 0, 1, r.nuitSeule);
     else if (!strcmp(l, "src"))   ok = lireEntier(v, 0, 2, r.source);
     else if (!strcmp(l, "kt"))    ok = lireEntier(v, 0, 1, r.noeuds);
     else if (!strcmp(l, "raf"))   ok = lireEntier(v, 0, 1, r.rafales);
@@ -1076,27 +1064,65 @@ bool texteInfo(int i, const struct tm& t, char* b, size_t n) {
   return false;
 }
 
+// Version courte de l'information i, a appeler apres texteInfo(). false si elle n'en a
+// pas, ou si elle depasse les 32 colonnes : on fait alors defiler le texte complet.
+bool texteCourt(int i, char* b, size_t n) {
+  xSemaphoreTake(verrou, portMAX_DELAY);
+  Meteo m = meteo;
+  xSemaphoreGive(verrou);
+  switch (i) {
+    case 1: snprintf(b, n, "%d\xB0" "C", m.temp); break;
+    case 2:
+      if (m.pluie != RIEN) snprintf(b, n, "%d%%", m.pluie);
+      else if (m.pluieMm == 0) snprintf(b, n, "0 mm");
+      else snprintf(b, n, "%d,%d mm", m.pluieMm / 10, m.pluieMm % 10);
+      break;
+    case 3: snprintf(b, n, "%d/%d\xB0" "C", m.mini, m.maxi); break;
+    case 7: {
+      float k = regl.noeuds ? 1 / 1.852f : 1;
+      int f = lroundf(m.vent * k);
+      if (f == 0) snprintf(b, n, "Vent 0");
+      else if (regl.rafales && m.rafale != RIEN)
+        snprintf(b, n, "%s %d/%d", texteVent(m.ventDir), f, (int)lroundf(m.rafale * k));
+      else snprintf(b, n, "%s %d", texteVent(m.ventDir), f);
+      break;
+    }
+    case 8: snprintf(b, n, m.qnh < 1000 ? "%d hPa" : "Q%d", m.qnh); break;
+    default: return false;
+  }
+  return P.getTextColumns(b) <= NB_MATRICES * 8;
+}
+
 // Change l'etat de l'affichage et remet son chronometre a zero.
 void allerA(Etat e) { etat = e; tEtat = millis(); derniereSec = -1; }
 
-// Choisit UNE information a montrer : parmi celles dont le delai est ecoule, la
-// plus ancienne. false si aucune n'est due : l'heure reste alors affichee.
+// Montre l'information suivante du carrousel. Avec des favorites, une place sur deux
+// leur est reservee ; dans chaque groupe passe celle qui attend depuis le plus
+// longtemps. false si aucune information n'est disponible : l'heure reste affichee.
+#define INFO_FIXE_MS 2000                    // duree d'un texte court
+bool infoFixe = false;                       // information en cours : fixe ou defilante
 bool lancerInfo(const struct tm& t) {
-  static uint32_t tVue[NB_INFOS];
-  static bool vue[NB_INFOS];
-  uint32_t m = millis(), ageMax = 0;
-  int choix = -1;
-  char b[96], texte[96];
+  static const uint8_t ORDRE[NB_INFOS] = {0, 1, 2, 7, 8, 3, 4, 5, 6};   // comme dans la page
+  static uint32_t passage[NB_INFOS];         // numero du dernier passage, 0 = jamais
+  static uint32_t tour = 0;
+  char b[96];
+  int dispo = 0, nFav = 0, nAutres = 0;
   for (int i = 0; i < NB_INFOS; i++) {
-    uint32_t age = vue[i] ? m - tVue[i] : UINT32_MAX - i;
-    if (vue[i] && age < (uint32_t)regl.freq[i] * 60000UL) continue;
-    if (age <= ageMax || !texteInfo(i, t, b, sizeof(b))) continue;
-    ageMax = age; choix = i;
-    strcpy(texte, b);
+    if (!texteInfo(i, t, b, sizeof(b))) continue;
+    dispo |= 1 << i;
+    if (regl.favoris & (1 << i)) nFav++; else nAutres++;
   }
-  if (choix < 0) return false;
-  vue[choix] = true; tVue[choix] = m;
-  defiler(texte);
+  if (!dispo) return false;
+  if (nFav > 0 && nFav < nAutres)            // sinon les favorites ne gagneraient rien
+    dispo &= (tour % 2 == 0) ? regl.favoris : ~regl.favoris;
+  int choix = -1;
+  for (int i : ORDRE)
+    if ((dispo & (1 << i)) && (choix < 0 || passage[i] < passage[choix])) choix = i;
+  if (!texteInfo(choix, t, b, sizeof(b))) return false;   // perimee a l'instant
+  passage[choix] = ++tour;
+  char c[24];
+  infoFixe = regl.court && texteCourt(choix, c, sizeof(c));
+  if (infoFixe) afficherFixe(c); else defiler(b);
   allerA(INFO);
   return true;
 }
@@ -1190,11 +1216,18 @@ void gererAffichage(bool heureOk, const struct tm& t) {
         P.setTextAlignment(PA_CENTER);
         P.print(bufTexte);
       }
-      if (depuis >= (uint32_t)regl.duree * 1000) lancerInfo(t);
+      if (depuis >= (uint32_t)regl.duree * 1000) {
+        bool nuit = dansPlage(t.tm_hour * 60 + t.tm_min, regl.nuit, regl.aube);
+        // Rien a montrer : on attend un nouveau delai sans toucher a l'heure affichee
+        if ((nuit && regl.nuitSeule) || !lancerInfo(t)) tEtat = millis();
+      }
       break;
 
     case INFO:
-      if (P.displayAnimate()) allerA(HEURE);   // texte defile en entier, retour a l'heure
+      if (infoFixe ? depuis >= INFO_FIXE_MS : P.displayAnimate()) {
+        P.displayClear();
+        allerA(HEURE);                       // texte montre en entier, retour a l'heure
+      }
       break;
   }
 }
@@ -1257,6 +1290,14 @@ void setup() {
   prefs.begin("horloge", false);
   String cfg = prefs.getString("cfg", "");
   if (cfg.length() && !appliquerTexte(cfg.c_str(), regl)) Serial.println("[Cfg] Illisible : valeurs d'usine");
+  if (cfg.length() && cfg.indexOf("\nfav=") < 0) {
+    // Reglages d'une version 22 ou anterieure : on garde tout, on ajoute le vent et
+    // la pression, et on adopte le nouveau rythme (l'ancien etait de 30 s).
+    regl.infos |= 0x180;
+    regl.duree = 8;
+    prefs.putString("cfg", reglagesEnTexte(true));
+    Serial.println("[Cfg] Reglages d'une ancienne version adaptes");
+  }
   Preferences p;
   if (p.begin("wifi", false)) {
     strlcpy(wSsid, p.getString("ssid", "").c_str(), sizeof(wSsid));
